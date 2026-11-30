@@ -130,6 +130,10 @@ export function isSuitColor(value: unknown): value is SuitColor {
   return typeof value === 'string' && (COLORS as readonly string[]).includes(value);
 }
 
+export function getBigPImmunityRounds(difficulty: DifficultyLevel): number {
+  return difficulty === 'bomboclatt' ? 10 : 2;
+}
+
 export interface MultiRoundDeal {
   deck: Card[];
   hands: Card[][];
@@ -137,6 +141,7 @@ export interface MultiRoundDeal {
   currentColor: SuitColor;
   jasirSeatIndexes: number[];
   customGrantSeatIndexes: number[];
+  bigPGrantSeatIndexes: number[];
 }
 
 export const GOONER_SURJO_SPAWN_CHANCE = 0.03;
@@ -163,6 +168,8 @@ export function dealRoundMulti(
   const hands: Card[][] = Array.from({ length: count }, () => []);
   const jasirSeatIndexes: number[] = [];
   const customGrantSeatIndexes: number[] = [];
+  const bigPGrantSeatIndexes: number[] = [];
+  let nextExclusiveUid = deck.reduce((max, c) => Math.max(max, c.uid), 0) + 1000;
 
   seatNames.slice(0, count).forEach((name, idx) => {
     const normalized = name.trim().toLowerCase();
@@ -184,6 +191,13 @@ export function dealRoundMulti(
           hands[idx].push(customCard);
         }
       }
+    } else if (normalized === 'tuz') {
+      bigPGrantSeatIndexes.push(idx);
+      hands[idx].push({
+        color: 'Wild',
+        value: 'Big P',
+        uid: nextExclusiveUid++,
+      });
     }
   });
 
@@ -213,6 +227,7 @@ export function dealRoundMulti(
     currentColor,
     jasirSeatIndexes,
     customGrantSeatIndexes,
+    bigPGrantSeatIndexes,
   };
 }
 
@@ -277,6 +292,12 @@ export function drawOneFromDeck(
   const surjoUsed = Boolean(options?.surjoUsed);
   const surjoDrawChance = options?.surjoDrawChance ?? 0;
 
+  for (let i = deck.length - 1; i >= 0; i--) {
+    if (deck[i].value === 'Big P' || (surjoUsed && deck[i].value === 'Gooner Surjo')) {
+      deck.splice(i, 1);
+    }
+  }
+
   let reshuffled = false;
   if (deck.length === 0) {
     if (discard.length <= 1) {
@@ -284,7 +305,9 @@ export function drawOneFromDeck(
     }
     const top = discard.pop()!;
     const recycled = shuffle(
-      discard.filter((c) => !(surjoUsed && c.value === 'Gooner Surjo'))
+      discard.filter(
+        (c) => c.value !== 'Big P' && !(surjoUsed && c.value === 'Gooner Surjo')
+      )
     );
     deck.push(...recycled);
     discard.length = 0;
@@ -292,15 +315,8 @@ export function drawOneFromDeck(
     reshuffled = true;
   }
 
-  if (surjoUsed) {
-    for (let i = deck.length - 1; i >= 0; i--) {
-      if (deck[i].value === 'Gooner Surjo') {
-        deck.splice(i, 1);
-      }
-    }
-    if (deck.length === 0) {
-      return { card: null, reshuffled };
-    }
+  if (deck.length === 0) {
+    return { card: null, reshuffled };
   }
 
   let card: Card | null = null;

@@ -67,8 +67,17 @@ export const BOMBOCLATT_CARD_ART: Record<BomboclattCardValue, string> = {
   'Toothpick Alif': 'assets/aistudio/Toothpick_Alif_f4a60960.jpeg',
 };
 
+export const EXCLUSIVE_CARD_VALUES = ['Big P'] as const;
+export type ExclusiveCardValue = (typeof EXCLUSIVE_CARD_VALUES)[number];
+
+export const EXCLUSIVE_CARD_ART: Record<ExclusiveCardValue, string> = {
+  'Big P': 'assets/aistudio/image_c814c54d.png',
+};
+
 export function getBomboclattCardArtUrl(value: string): string | null {
-  const rel = BOMBOCLATT_CARD_ART[value as BomboclattCardValue];
+  const rel =
+    BOMBOCLATT_CARD_ART[value as BomboclattCardValue] ??
+    EXCLUSIVE_CARD_ART[value as ExclusiveCardValue];
   if (!rel) return null;
   const base = (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/';
   const normalizedBase = base.endsWith('/') ? base : `${base}/`;
@@ -147,6 +156,7 @@ export interface SeatInfo {
   cardCount: number;
   unoArmed: boolean;
   eliminated: boolean;
+  immunityRounds?: number;
   score: number;
   kickVotes?: number;
   kickVotesRequired?: number;
@@ -256,6 +266,18 @@ export type EffectEvent =
       victimIndex?: number;
     }
   | {
+      kind: 'big_p_immunity';
+      whoName: string;
+      rounds: number;
+      seatIndex?: number;
+    }
+  | {
+      kind: 'immune_block';
+      whoName: string;
+      cardValue: string;
+      seatIndex?: number;
+    }
+  | {
       kind: 'win';
       winnerRole: PlayerRole;
       winnerIndex?: number;
@@ -266,6 +288,7 @@ export type EffectEvent =
       kind: 'deal';
       isJasirBoost: boolean;
       isCustomGrant?: boolean;
+      isBigPGrant?: boolean;
       difficulty?: DifficultyLevel;
     };
 

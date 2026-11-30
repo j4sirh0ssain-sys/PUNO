@@ -3,6 +3,7 @@ import { TABLE_THEMES, type TableTheme, type TableThemeId } from './themes.ts';
 import {
   BOMBOCLATT_CARD_VALUES,
   COLORS,
+  EXCLUSIVE_CARD_VALUES,
   getBomboclattCardArtUrl,
   PALETTE,
   type Card,
@@ -346,7 +347,7 @@ export class PunoCanvasEngine {
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     if (typeof Image !== 'undefined') {
-      for (const value of BOMBOCLATT_CARD_VALUES) {
+      for (const value of [...BOMBOCLATT_CARD_VALUES, ...EXCLUSIVE_CARD_VALUES]) {
         const url = getBomboclattCardArtUrl(value);
         if (url) {
           const img = new Image();
@@ -886,6 +887,10 @@ export class PunoCanvasEngine {
         this.addBanner('CUSTOM CARDS GRANTED!', '#d946ef', 0.62, 1.85, -60, 0.2);
         this.spawnBurst(this.cx, this.cy, '#d946ef', 34, 320);
         this.spawnRing(this.cx, this.cy, '#d946ef', 36, 260, 0.8, 5);
+      } else if (eff.isBigPGrant) {
+        this.addBanner('BIG P GRANTED!', '#f9a8d4', 0.66, 1.75, -52, 0.25);
+        this.spawnBurst(this.cx, this.cy, '#f9a8d4', 30, 290);
+        this.spawnRing(this.cx, this.cy, '#fde047', 30, 240, 0.75, 4.5);
       } else if (eff.difficulty === 'bomboclatt') {
         this.addBanner('BOMBOCLATT!', '#d946ef', 0.72, 1.35, -20, 0.45);
         this.spawnRing(this.cx, this.cy, '#d946ef', 32, 240, 0.75, 4.5);
@@ -1073,6 +1078,39 @@ export class PunoCanvasEngine {
           '#fbbf24',
           true
         );
+      }
+      return;
+    }
+
+    if (eff.kind === 'big_p_immunity') {
+      this.addBanner(`BIG P! IMMUNE ${eff.rounds} ROUNDS`, '#f9a8d4', 0.8, 1.7, -78, 0.04);
+      if (!this.reducedMotion) {
+        this.tableFlash = 0.34;
+        this.tableFlashColor = '#f9a8d4';
+      }
+      this.spawnBurst(px, py, '#fde047', 26, 280);
+      this.spawnBurst(px, py, '#f9a8d4', 24, 260);
+      this.spawnRing(px, py, '#fde047', 24, 240, 0.82, 4.5);
+      if (typeof eff.seatIndex === 'number') {
+        const [sx, sy] = this.getSeatPos(eff.seatIndex);
+        this.spawnBurst(sx, sy, '#fde047', 26, 240);
+        this.spawnRing(sx, sy, '#f9a8d4', 20, 155, 0.8, 4);
+      }
+      return;
+    }
+
+    if (eff.kind === 'immune_block') {
+      this.addBanner(`IMMUNE! ${eff.cardValue.toUpperCase()} BLOCKED`, '#fde047', 0.74, 1.45, -75, 0.03);
+      if (!this.reducedMotion) {
+        this.tableFlash = 0.24;
+        this.tableFlashColor = '#fde047';
+      }
+      this.spawnBurst(px, py, '#fde047', 22, 230);
+      this.spawnRing(px, py, '#fde047', 20, 200, 0.7, 4);
+      if (typeof eff.seatIndex === 'number') {
+        const [sx, sy] = this.getSeatPos(eff.seatIndex);
+        this.spawnBurst(sx, sy, '#fde047', 22, 210);
+        this.spawnRing(sx, sy, '#ffffff', 16, 130, 0.65, 3.5);
       }
       return;
     }
@@ -2018,19 +2056,24 @@ export class PunoCanvasEngine {
       // Seat nameplate below mini hand
       const plateW = compact ? (nOpp >= 6 ? 68 : 84) : nOpp >= 7 ? 94 : 112;
       const plateH = compact ? 20 : 22;
+      const immunityRounds = !seat.eliminated ? (seat.immunityRounds ?? 0) : 0;
 
       ctx.save();
       ctx.fillStyle = isTurn
         ? mixHex(this.theme.surface, this.theme.accent, 0.24)
-        : 'rgba(9, 15, 22, 0.84)';
+        : immunityRounds > 0
+          ? 'rgba(56, 24, 42, 0.88)'
+          : 'rgba(9, 15, 22, 0.84)';
       ctx.strokeStyle = seat.eliminated
         ? '#64748b'
-        : isTurn
-          ? this.theme.accent
-          : seat.cardCount === 1
-            ? '#f43f5e'
-            : this.theme.surfaceBorder;
-      ctx.lineWidth = isTurn ? 1.8 : 1.1;
+        : immunityRounds > 0
+          ? '#fde047'
+          : isTurn
+            ? this.theme.accent
+            : seat.cardCount === 1
+              ? '#f43f5e'
+              : this.theme.surfaceBorder;
+      ctx.lineWidth = isTurn || immunityRounds > 0 ? 1.8 : 1.1;
       this.roundRectPath(ctx, seatX - plateW / 2, plateY - plateH / 2, plateW, plateH, 8);
       ctx.fill();
       ctx.stroke();
@@ -2050,15 +2093,20 @@ export class PunoCanvasEngine {
       const maxChars = compact && nOpp >= 6 ? 5 : 8;
       const shortName =
         seat.name.length > maxChars ? `${seat.name.slice(0, maxChars - 1)}…` : seat.name;
-      const label = `${shortName} · ${statusText}`;
+      const label =
+        immunityRounds > 0
+          ? `${shortName} · ${statusText} · 🛡${immunityRounds}`
+          : `${shortName} · ${statusText}`;
 
       ctx.fillStyle = seat.eliminated
         ? '#94a3b8'
-        : seat.cardCount === 1
-          ? '#fda4af'
-          : isTurn
-            ? this.theme.accent
-            : '#eef4f2';
+        : immunityRounds > 0
+          ? '#fde68a'
+          : seat.cardCount === 1
+            ? '#fda4af'
+            : isTurn
+              ? this.theme.accent
+              : '#eef4f2';
       ctx.fillText(label, seatX, plateY + 0.5, plateW - 10);
       ctx.restore();
     });
@@ -2414,7 +2462,9 @@ export class PunoCanvasEngine {
       return;
     }
 
-    const isBomboclattCard = (BOMBOCLATT_CARD_VALUES as readonly string[]).includes(card.value);
+    const isBomboclattCard =
+      (BOMBOCLATT_CARD_VALUES as readonly string[]).includes(card.value) ||
+      (EXCLUSIVE_CARD_VALUES as readonly string[]).includes(card.value);
     const base = th.suitHex[card.color];
 
     if (isBomboclattCard) {
@@ -2830,7 +2880,9 @@ export class PunoCanvasEngine {
             ? 'KAUWA'
             : card.value === 'Gooner Surjo'
               ? 'SURJO'
-              : 'ALIF';
+              : card.value === 'Big P'
+                ? 'BIG P'
+                : 'ALIF';
     } else if (card.color === 'Wild') {
       if (card.value === '+10') {
         corner = '+10';

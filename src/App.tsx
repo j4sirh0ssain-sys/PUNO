@@ -12,6 +12,7 @@ import {
   Play,
   QrCode,
   RotateCcw,
+  Shield,
   Skull,
   Sparkles,
   Star,
@@ -40,6 +41,7 @@ import {
   dealRoundMulti,
   drawColorRoulette,
   drawOneFromDeck,
+  getBigPImmunityRounds,
   getDrawAmount,
   getHandLimit,
   getNextAliveSeatIndex,
@@ -81,6 +83,7 @@ interface SoloSeat {
   hand: Card[];
   unoArmed: boolean;
   eliminated: boolean;
+  immunityRounds: number;
   score: number;
 }
 
@@ -619,6 +622,7 @@ export default function App() {
             '+2',
             '+4',
             'Wild',
+            'Big P',
             ...BOMBOCLATT_CARD_VALUES,
           ].includes(eff.card.value);
           soundFx.playCard(isPower);
@@ -631,6 +635,10 @@ export default function App() {
         soundFx.playSteal();
       } else if (eff.kind === 'surjo_ko') {
         soundFx.playEliminate();
+      } else if (eff.kind === 'big_p_immunity') {
+        soundFx.playImmunity();
+      } else if (eff.kind === 'immune_block') {
+        soundFx.playImmuneBlock();
       } else if (eff.kind === 'uno') {
         soundFx.playUno();
       } else if (eff.kind === 'uno_penalty' || eff.kind === 'mercy_ko') {
@@ -665,6 +673,7 @@ export default function App() {
         cardCount: seat.hand.length,
         unoArmed: seat.unoArmed,
         eliminated: seat.eliminated,
+        immunityRounds: seat.immunityRounds,
         score: seat.score,
       }));
 
@@ -758,6 +767,7 @@ export default function App() {
       const dealt = dealRoundMulti(seatNames, effectiveDiff);
       const jasirBoost = dealt.jasirSeatIndexes.includes(0);
       const customGrant = dealt.customGrantSeatIndexes.includes(0);
+      const bigPGrant = dealt.bigPGrantSeatIndexes.includes(0);
 
       const seats: SoloSeat[] = seatNames.map((name, idx) => ({
         index: idx,
@@ -766,6 +776,7 @@ export default function App() {
         hand: dealt.hands[idx] ?? [],
         unoArmed: false,
         eliminated: false,
+        immunityRounds: 0,
         score:
           preserveScore && prev && prev.playerCount === effectiveCount && prev.seats[idx]
             ? prev.seats[idx].score
@@ -795,11 +806,13 @@ export default function App() {
           ? 'j4s1r POWER-UP: 7 power cards dealt!'
           : customGrant
             ? 'j4s1rlol BOMBOCLATT: all 4 custom cards granted!'
-            : effectiveDiff === 'bomboclatt'
-              ? 'BOMBOCLATT MODE — 50-card KO limit & chaos cards!'
-              : effectiveDiff === 'no_mercy'
-                ? 'NO MERCY MODE — 25+ cards = KO!'
-                : `Shuffling & dealing (${effectiveCount} players)...`,
+            : bigPGrant
+              ? `Tuz EXCLUSIVE: Big P granted (${getBigPImmunityRounds(effectiveDiff)}-round immunity)!`
+              : effectiveDiff === 'bomboclatt'
+                ? 'BOMBOCLATT MODE — 50-card KO limit & chaos cards!'
+                : effectiveDiff === 'no_mercy'
+                  ? 'NO MERCY MODE — 25+ cards = KO!'
+                  : `Shuffling & dealing (${effectiveCount} players)...`,
         roundId: nextRoundId,
       };
 
@@ -810,6 +823,7 @@ export default function App() {
           kind: 'deal',
           isJasirBoost: jasirBoost,
           isCustomGrant: customGrant,
+          isBigPGrant: bigPGrant,
           difficulty: effectiveDiff,
         },
       ]);
@@ -852,11 +866,43 @@ export default function App() {
       steps
     );
 
+  const isSoloSeatImmune = (seat: SoloSeat | undefined): boolean =>
+    Boolean(seat && !seat.eliminated && seat.immunityRounds > 0);
+
+  const transitionSoloTurn = (st: SoloInternalState, nextIdx: number): void => {
+    const prevIdx = st.turnIndex;
+    st.turnIndex = nextIdx;
+    if (nextIdx !== prevIdx) {
+      const nextSeat = st.seats[nextIdx];
+      if (nextSeat && !nextSeat.eliminated && nextSeat.immunityRounds > 0) {
+        nextSeat.immunityRounds = Math.max(0, nextSeat.immunityRounds - 1);
+      }
+    }
+    st.turn = nextIdx === 0 ? 'host' : 'guest';
+  };
+
+  const findFirstImmuneAliveAhead = (
+    s: SoloInternalState,
+    fromIndex: number
+  ): number | null => {
+    const total = s.seats.length;
+    let idx = fromIndex;
+    for (let step = 0; step < total; step++) {
+      idx = (idx + s.direction + total) % total;
+      if (idx === fromIndex) break;
+      const seat = s.seats[idx];
+      if (seat && !seat.eliminated && isSoloSeatImmune(seat)) {
+        return idx;
+      }
+    }
+    return null;
+  };
+
   const recycleSoloHand = (s: SoloInternalState, hand: Card[]) => {
     if (hand.length === 0) return;
     const kept = hand
       .splice(0, hand.length)
-      .filter((c) => !(s.goonerSurjoUsed && c.value === 'Gooner Surjo'));
+      .filter((c) => c.value !== 'Big P' && !(s.goonerSurjoUsed && c.value === 'Gooner Surjo'));
     if (kept.length > 0) {
       s.deck.unshift(...kept);
     }
@@ -928,6 +974,7 @@ export default function App() {
   ): void => {
     seat.eliminated = false;
     seat.unoArmed = false;
+    seat.immunityRounds = 0;
     shuffle(s.deck);
     let reshuffledAny = false;
     let drawn = 0;
@@ -955,6 +1002,7 @@ export default function App() {
       return false;
     }
     loserSeat.eliminated = true;
+    loserSeat.immunityRounds = 0;
     recycleSoloHand(s, loserSeat.hand);
     const alive = s.seats.filter((seat) => !seat.eliminated);
     const isSelfLoser = loserSeat.index === 0;
@@ -978,9 +1026,8 @@ export default function App() {
       scheduleSolo(950, () => {
         const st = soloRef.current;
         if (!st || st.roundId !== expectedRound || st.winner) return;
-        st.turnIndex = nextIdx;
+        transitionSoloTurn(st, nextIdx);
         const nextSeat = st.seats[nextIdx];
-        st.turn = nextIdx === 0 ? 'host' : 'guest';
         st.message = `${nextSeat.name}'s turn (${st.currentColor}).`;
         syncSoloToView();
         if (nextSeat.isCpu) {
@@ -999,9 +1046,8 @@ export default function App() {
     scheduleSolo(900, () => {
       const st = soloRef.current;
       if (!st || st.roundId !== expectedRound || st.winner) return;
-      st.turnIndex = nextIdx;
+      transitionSoloTurn(st, nextIdx);
       const nextSeat = st.seats[nextIdx];
-      st.turn = nextIdx === 0 ? 'host' : 'guest';
       st.message = `${nextSeat.name}'s turn (${st.currentColor}).`;
       syncSoloToView();
       if (nextSeat.isCpu) {
@@ -1017,6 +1063,11 @@ export default function App() {
       if (!s || s.roundId !== expectedRound || s.turn !== 'guest' || s.winner) return;
       const cpuSeat = s.seats[s.turnIndex];
       if (!cpuSeat || !cpuSeat.isCpu || cpuSeat.eliminated) return;
+
+      if (s.pendingDrawStack > 0 && isSoloSeatImmune(cpuSeat)) {
+        s.pendingDrawStack = 0;
+        s.pendingDrawMin = 0;
+      }
 
       const nextAliveIdx = advanceSoloIndex(s, 1);
       const nextAliveCount = s.seats[nextAliveIdx]?.hand.length ?? 7;
@@ -1051,8 +1102,7 @@ export default function App() {
         scheduleSolo(750, () => {
           const st = soloRef.current;
           if (!st || st.roundId !== expectedRound || st.winner) return;
-          st.turnIndex = nextIdx;
-          st.turn = nextIdx === 0 ? 'host' : 'guest';
+          transitionSoloTurn(st, nextIdx);
           syncSoloToView();
           if (nextSeat.isCpu) {
             scheduleSolo(650, () => runCpuTurn(expectedRound));
@@ -1090,8 +1140,7 @@ export default function App() {
           scheduleSolo(650, () => {
             const st = soloRef.current;
             if (!st || st.roundId !== expectedRound || st.winner) return;
-            st.turnIndex = nextIdx;
-            st.turn = nextIdx === 0 ? 'host' : 'guest';
+            transitionSoloTurn(st, nextIdx);
             syncSoloToView();
             if (nextSeat.isCpu) {
               scheduleSolo(650, () => runCpuTurn(expectedRound));
@@ -1126,8 +1175,15 @@ export default function App() {
           typeof chosenCardUid === 'number'
             ? selfSeat.hand.findIndex((c) => c.uid === chosenCardUid)
             : -1;
+        const giftableIndices = selfSeat.hand
+          .map((c, i) => (c.value !== 'Big P' ? i : -1))
+          .filter((i) => i >= 0);
         const pickIdx =
-          requestedIdx !== -1 ? requestedIdx : Math.floor(Math.random() * selfSeat.hand.length);
+          requestedIdx !== -1 && selfSeat.hand[requestedIdx]?.value !== 'Big P'
+            ? requestedIdx
+            : giftableIndices.length > 0
+              ? giftableIndices[Math.floor(Math.random() * giftableIndices.length)]
+              : Math.floor(Math.random() * selfSeat.hand.length);
         const [gifted] = selfSeat.hand.splice(pickIdx, 1);
         fromSeat.hand.push(gifted);
         effects.push({
@@ -1175,9 +1231,8 @@ export default function App() {
       scheduleSolo(650, () => {
         const st = soloRef.current;
         if (!st || st.roundId !== expectedRound || st.winner) return;
-        st.turnIndex = nextIdx;
+        transitionSoloTurn(st, nextIdx);
         const nextSeat = st.seats[nextIdx];
-        st.turn = nextIdx === 0 ? 'host' : 'guest';
         st.message = `${nextSeat.name}'s turn (${st.currentColor}).`;
         syncSoloToView();
         if (nextSeat.isCpu) {
@@ -1201,11 +1256,45 @@ export default function App() {
   ): boolean => {
     const aliveSeats = s.seats.filter((seat) => !seat.eliminated);
     const aliveOpponents = aliveSeats.filter((seat) => seat.index !== actor.index);
+    const vulnerableOpponents = aliveOpponents.filter((seat) => !isSoloSeatImmune(seat));
+
+    if (card.value === 'Big P') {
+      const rounds = getBigPImmunityRounds(s.difficulty);
+      actor.immunityRounds = rounds;
+      effects.push({
+        kind: 'big_p_immunity',
+        whoName: actor.name,
+        rounds,
+        seatIndex: actor.index,
+      });
+      const nextIdx = advanceSoloIndex(s, 1);
+      const nextSeat = s.seats[nextIdx];
+      s.message =
+        (penalizedUno ? 'Forgot UNO (+2)! ' : '') +
+        `BIG P! ${actor.name} is immune to all power cards for ${rounds} rounds! ${nextSeat.name}'s turn.`;
+      scheduleNextTurn(nextIdx, 950);
+      return true;
+    }
 
     if (card.value === 'Rizzler Arvin') {
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        const nextIdx = advanceSoloIndex(s, 1);
+        const nextSeat = s.seats[nextIdx];
+        effects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Rizzler Arvin',
+          seatIndex: shielded.index,
+        });
+        s.message = `${shielded.name} is IMMUNE (Big P) — Rizzler Arvin blocked! ${nextSeat.name}'s turn.`;
+        scheduleNextTurn(nextIdx, 850);
+        return true;
+      }
+
       const targetSeat =
-        aliveOpponents.length > 0
-          ? aliveOpponents[Math.floor(Math.random() * aliveOpponents.length)]
+        vulnerableOpponents.length > 0
+          ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
           : null;
       const line = RIZZ_PICKUP_LINES[Math.floor(Math.random() * RIZZ_PICKUP_LINES.length)];
       if (!targetSeat) {
@@ -1236,10 +1325,12 @@ export default function App() {
         return true;
       }
 
-      // Opponent is a CPU
-      const accepted = targetSeat.hand.length > 0 && Math.random() < 0.45;
+      const giftableIndices = targetSeat.hand
+        .map((c, i) => (c.value !== 'Big P' ? i : -1))
+        .filter((i) => i >= 0);
+      const accepted = giftableIndices.length > 0 && Math.random() < 0.45;
       if (accepted) {
-        const pickIdx = Math.floor(Math.random() * targetSeat.hand.length);
+        const pickIdx = giftableIndices[Math.floor(Math.random() * giftableIndices.length)];
         const [gifted] = targetSeat.hand.splice(pickIdx, 1);
         actor.hand.push(gifted);
         effects.push({
@@ -1284,9 +1375,23 @@ export default function App() {
     }
 
     if (card.value === 'Rafath Kauwa') {
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        const nextIdx = advanceSoloIndex(s, 1);
+        const nextSeat = s.seats[nextIdx];
+        effects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Rafath Kauwa',
+          seatIndex: shielded.index,
+        });
+        s.message = `${shielded.name} is IMMUNE (Big P) — Rafath Kauwa blocked! ${nextSeat.name}'s turn.`;
+        scheduleNextTurn(nextIdx, 850);
+        return true;
+      }
       const targetSeat =
-        aliveOpponents.length > 0
-          ? aliveOpponents[Math.floor(Math.random() * aliveOpponents.length)]
+        vulnerableOpponents.length > 0
+          ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
           : null;
       if (targetSeat) {
         effects.push({
@@ -1332,12 +1437,27 @@ export default function App() {
         return true;
       }
       s.goonerSurjoUsed = true;
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        const nextIdx = advanceSoloIndex(s, 1);
+        const nextSeat = s.seats[nextIdx];
+        effects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Gooner Surjo',
+          seatIndex: shielded.index,
+        });
+        s.message = `${shielded.name} is IMMUNE (Big P) — Gooner Surjo blocked! ${nextSeat.name}'s turn.`;
+        scheduleNextTurn(nextIdx, 900);
+        return true;
+      }
       const targetSeat =
-        aliveOpponents.length > 0
-          ? aliveOpponents[Math.floor(Math.random() * aliveOpponents.length)]
+        vulnerableOpponents.length > 0
+          ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
           : null;
       if (targetSeat) {
         targetSeat.eliminated = true;
+        targetSeat.immunityRounds = 0;
         recycleSoloHand(s, targetSeat.hand);
         effects.push({
           kind: 'surjo_ko',
@@ -1377,7 +1497,21 @@ export default function App() {
     }
 
     if (card.value === 'Toothpick Alif') {
-      const candidates = aliveOpponents.filter((opp) =>
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        const nextIdx = advanceSoloIndex(s, 1);
+        const nextSeat = s.seats[nextIdx];
+        effects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Toothpick Alif',
+          seatIndex: shielded.index,
+        });
+        s.message = `${shielded.name} is IMMUNE (Big P) — Toothpick Alif blocked! ${nextSeat.name}'s turn.`;
+        scheduleNextTurn(nextIdx, 850);
+        return true;
+      }
+      const candidates = vulnerableOpponents.filter((opp) =>
         opp.hand.some((c) => POWER_CARD_VALUES.has(c.value))
       );
       if (candidates.length > 0) {
@@ -1499,9 +1633,8 @@ export default function App() {
         scheduleSolo(delayMs, () => {
           const st = soloRef.current;
           if (!st || st.roundId !== expectedRound || st.winner) return;
-          st.turnIndex = nextIdx;
+          transitionSoloTurn(st, nextIdx);
           const nextSeat = st.seats[nextIdx];
-          st.turn = nextIdx === 0 ? 'host' : 'guest';
           if (nextMessage) st.message = nextMessage;
           syncSoloToView();
           if (nextSeat.isCpu) {
@@ -1529,19 +1662,28 @@ export default function App() {
       const drawAmount = getDrawAmount(card);
 
       if (drawAmount > 0) {
-        if (isNoMercyRuleset(s.difficulty)) {
+        const victimIdx = advanceSoloIndex(s, 1);
+        const victimSeat = s.seats[victimIdx];
+        if (isSoloSeatImmune(victimSeat)) {
+          s.pendingDrawStack = 0;
+          s.pendingDrawMin = 0;
+          effects.push({
+            kind: 'immune_block',
+            whoName: victimSeat.name,
+            cardValue: card.value,
+            seatIndex: victimSeat.index,
+          });
+          s.message = `${victimSeat.name} is IMMUNE (Big P) — ${card.value} blocked! ${victimSeat.name}'s turn.`;
+          scheduleNextTurn(victimIdx, 850);
+        } else if (isNoMercyRuleset(s.difficulty)) {
           s.pendingDrawStack += drawAmount;
           s.pendingDrawMin = s.difficulty === 'bomboclatt' ? 2 : drawAmount;
-          const nextIdx = advanceSoloIndex(s, 1);
-          const nextSeat = s.seats[nextIdx];
           s.message =
             s.difficulty === 'bomboclatt'
-              ? `${cpuSeat.name} stacked ${card.value}! ${nextSeat.name}: stack any + card or take +${s.pendingDrawStack}.`
-              : `${cpuSeat.name} stacked ${card.value}! ${nextSeat.name}: stack +${drawAmount}+ or take +${s.pendingDrawStack}.`;
-          scheduleNextTurn(nextIdx, 750);
+              ? `${cpuSeat.name} stacked ${card.value}! ${victimSeat.name}: stack any + card or take +${s.pendingDrawStack}.`
+              : `${cpuSeat.name} stacked ${card.value}! ${victimSeat.name}: stack +${drawAmount}+ or take +${s.pendingDrawStack}.`;
+          scheduleNextTurn(victimIdx, 750);
         } else {
-          const victimIdx = advanceSoloIndex(s, 1);
-          const victimSeat = s.seats[victimIdx];
           for (let i = 0; i < drawAmount; i++) {
             const res = drawSoloOne(s, victimSeat.hand);
             if (res.reshuffled) effects.push({ kind: 'reshuffle' });
@@ -1559,6 +1701,17 @@ export default function App() {
       } else if (card.value === 'Roulette') {
         const victimIdx = advanceSoloIndex(s, 1);
         const victimSeat = s.seats[victimIdx];
+        if (isSoloSeatImmune(victimSeat)) {
+          effects.push({
+            kind: 'immune_block',
+            whoName: victimSeat.name,
+            cardValue: 'Roulette',
+            seatIndex: victimSeat.index,
+          });
+          s.message = `${victimSeat.name} is IMMUNE (Big P) — Color Roulette blocked! ${victimSeat.name}'s turn.`;
+          scheduleNextTurn(victimIdx, 850);
+          return;
+        }
         const rRes = drawColorRoulette(s.deck, s.discard, victimSeat.hand, nextColor);
         if (s.goonerSurjoUsed) {
           for (let i = s.deck.length - 1; i >= 0; i--) {
@@ -1590,22 +1743,59 @@ export default function App() {
         s.message = `Color Roulette (${nextColor}) — ${victimSeat.name} drew ${rRes.drawnCount}!`;
         scheduleNextTurn(nextIdx, 1100, `${nextSeat.name}'s turn — color is ${nextColor}.`);
       } else if (card.value === 'Skip All') {
-        s.message = `${cpuSeat.name} played Skip All — goes again!`;
-        scheduleNextTurn(cpuSeat.index, 850);
+        const immuneStopIdx = findFirstImmuneAliveAhead(s, cpuSeat.index);
+        if (immuneStopIdx !== null) {
+          const immuneSeat = s.seats[immuneStopIdx];
+          effects.push({
+            kind: 'immune_block',
+            whoName: immuneSeat.name,
+            cardValue: 'Skip All',
+            seatIndex: immuneSeat.index,
+          });
+          s.message = `${immuneSeat.name} is IMMUNE (Big P) — Skip All blocked! ${immuneSeat.name}'s turn.`;
+          scheduleNextTurn(immuneStopIdx, 850);
+        } else {
+          s.message = `${cpuSeat.name} played Skip All — goes again!`;
+          scheduleNextTurn(cpuSeat.index, 850);
+        }
       } else if (card.value === 'Skip') {
-        const skippedSeat = s.seats[advanceSoloIndex(s, 1)];
-        const nextIdx = advanceSoloIndex(s, 2);
-        const nextSeat = s.seats[nextIdx];
-        s.message = cpuForgotUno
-          ? `${cpuSeat.name} forgot UNO (+2), skipped ${skippedSeat.name}!`
-          : `${cpuSeat.name} skipped ${skippedSeat.name} — ${nextSeat.name}'s turn.`;
-        scheduleNextTurn(nextIdx, 800);
+        const skippedIdx = advanceSoloIndex(s, 1);
+        const skippedSeat = s.seats[skippedIdx];
+        if (isSoloSeatImmune(skippedSeat)) {
+          effects.push({
+            kind: 'immune_block',
+            whoName: skippedSeat.name,
+            cardValue: 'Skip',
+            seatIndex: skippedSeat.index,
+          });
+          s.message = `${skippedSeat.name} is IMMUNE (Big P) — Skip blocked! ${skippedSeat.name}'s turn.`;
+          scheduleNextTurn(skippedIdx, 850);
+        } else {
+          const nextIdx = advanceSoloIndex(s, 2);
+          const nextSeat = s.seats[nextIdx];
+          s.message = cpuForgotUno
+            ? `${cpuSeat.name} forgot UNO (+2), skipped ${skippedSeat.name}!`
+            : `${cpuSeat.name} skipped ${skippedSeat.name} — ${nextSeat.name}'s turn.`;
+          scheduleNextTurn(nextIdx, 800);
+        }
       } else if (card.value === 'Reverse') {
         if (aliveCount <= 2) {
-          s.message = cpuForgotUno
-            ? `${cpuSeat.name} forgot UNO (+2), reversed back!`
-            : `${cpuSeat.name} reversed — goes again!`;
-          scheduleNextTurn(cpuSeat.index, 800);
+          const oppSeat = s.seats.find((seat) => !seat.eliminated && seat.index !== cpuSeat.index);
+          if (oppSeat && isSoloSeatImmune(oppSeat)) {
+            effects.push({
+              kind: 'immune_block',
+              whoName: oppSeat.name,
+              cardValue: 'Reverse',
+              seatIndex: oppSeat.index,
+            });
+            s.message = `${oppSeat.name} is IMMUNE (Big P) — Reverse skip blocked! ${oppSeat.name}'s turn.`;
+            scheduleNextTurn(oppSeat.index, 850);
+          } else {
+            s.message = cpuForgotUno
+              ? `${cpuSeat.name} forgot UNO (+2), reversed back!`
+              : `${cpuSeat.name} reversed — goes again!`;
+            scheduleNextTurn(cpuSeat.index, 800);
+          }
         } else {
           s.direction = s.direction === 1 ? -1 : 1;
           const nextIdx = advanceSoloIndex(s, 1);
@@ -1699,9 +1889,8 @@ export default function App() {
         scheduleSolo(delayMs, () => {
           const st = soloRef.current;
           if (!st || st.roundId !== expectedRound || st.winner) return;
-          st.turnIndex = nextIdx;
+          transitionSoloTurn(st, nextIdx);
           const nextSeat = st.seats[nextIdx];
-          st.turn = nextIdx === 0 ? 'host' : 'guest';
           if (nextMessage) st.message = nextMessage;
           syncSoloToView();
           if (nextSeat.isCpu) {
@@ -1729,18 +1918,27 @@ export default function App() {
       const drawAmount = getDrawAmount(card);
 
       if (drawAmount > 0) {
-        if (isNoMercyRuleset(s.difficulty)) {
+        const victimIdx = advanceSoloIndex(s, 1);
+        const victimSeat = s.seats[victimIdx];
+        if (isSoloSeatImmune(victimSeat)) {
+          s.pendingDrawStack = 0;
+          s.pendingDrawMin = 0;
+          effects.push({
+            kind: 'immune_block',
+            whoName: victimSeat.name,
+            cardValue: card.value,
+            seatIndex: victimSeat.index,
+          });
+          s.message = `${victimSeat.name} is IMMUNE (Big P) — ${card.value} blocked! ${victimSeat.name}'s turn.`;
+          scheduleNextTurn(victimIdx, 850);
+        } else if (isNoMercyRuleset(s.difficulty)) {
           s.pendingDrawStack += drawAmount;
           s.pendingDrawMin = s.difficulty === 'bomboclatt' ? 2 : drawAmount;
-          const nextIdx = advanceSoloIndex(s, 1);
-          const nextSeat = s.seats[nextIdx];
           s.message = penalizedUno
-            ? `Forgot UNO (+2)! ${nextSeat.name} faces +${s.pendingDrawStack} stack...`
-            : `You stacked ${card.value}! ${nextSeat.name} faces +${s.pendingDrawStack}...`;
-          scheduleNextTurn(nextIdx, 800);
+            ? `Forgot UNO (+2)! ${victimSeat.name} faces +${s.pendingDrawStack} stack...`
+            : `You stacked ${card.value}! ${victimSeat.name} faces +${s.pendingDrawStack}...`;
+          scheduleNextTurn(victimIdx, 800);
         } else {
-          const victimIdx = advanceSoloIndex(s, 1);
-          const victimSeat = s.seats[victimIdx];
           for (let i = 0; i < drawAmount; i++) {
             const res = drawSoloOne(s, victimSeat.hand);
             if (res.reshuffled) effects.push({ kind: 'reshuffle' });
@@ -1760,6 +1958,17 @@ export default function App() {
       } else if (card.value === 'Roulette') {
         const victimIdx = advanceSoloIndex(s, 1);
         const victimSeat = s.seats[victimIdx];
+        if (isSoloSeatImmune(victimSeat)) {
+          effects.push({
+            kind: 'immune_block',
+            whoName: victimSeat.name,
+            cardValue: 'Roulette',
+            seatIndex: victimSeat.index,
+          });
+          s.message = `${victimSeat.name} is IMMUNE (Big P) — Color Roulette blocked! ${victimSeat.name}'s turn.`;
+          scheduleNextTurn(victimIdx, 850);
+          return;
+        }
         const rRes = drawColorRoulette(s.deck, s.discard, victimSeat.hand, chosenColor);
         if (s.goonerSurjoUsed) {
           for (let i = s.deck.length - 1; i >= 0; i--) {
@@ -1795,26 +2004,63 @@ export default function App() {
           nextIdx === 0 ? 'Your turn again!' : `${nextSeat.name}'s turn (${chosenColor}).`
         );
       } else if (card.value === 'Skip All') {
-        s.message = penalizedUno ? 'Forgot UNO (+2)! Skip All — play again.' : 'Skip All — play again!';
-        scheduleNextTurn(0, 800, 'Your turn again!');
+        const immuneStopIdx = findFirstImmuneAliveAhead(s, selfSeat.index);
+        if (immuneStopIdx !== null) {
+          const immuneSeat = s.seats[immuneStopIdx];
+          effects.push({
+            kind: 'immune_block',
+            whoName: immuneSeat.name,
+            cardValue: 'Skip All',
+            seatIndex: immuneSeat.index,
+          });
+          s.message = `${immuneSeat.name} is IMMUNE (Big P) — Skip All blocked! ${immuneSeat.name}'s turn.`;
+          scheduleNextTurn(immuneStopIdx, 850);
+        } else {
+          s.message = penalizedUno ? 'Forgot UNO (+2)! Skip All — play again.' : 'Skip All — play again!';
+          scheduleNextTurn(0, 800, 'Your turn again!');
+        }
       } else if (card.value === 'Skip') {
-        const skippedSeat = s.seats[advanceSoloIndex(s, 1)];
-        const nextIdx = advanceSoloIndex(s, 2);
-        const nextSeat = s.seats[nextIdx];
-        s.message = penalizedUno
-          ? `Forgot UNO (+2)! ${skippedSeat.name} skipped.`
-          : `${skippedSeat.name} skipped!`;
-        scheduleNextTurn(
-          nextIdx,
-          800,
-          nextIdx === 0 ? 'Your turn again!' : `${nextSeat.name}'s turn (${chosenColor}).`
-        );
+        const skippedIdx = advanceSoloIndex(s, 1);
+        const skippedSeat = s.seats[skippedIdx];
+        if (isSoloSeatImmune(skippedSeat)) {
+          effects.push({
+            kind: 'immune_block',
+            whoName: skippedSeat.name,
+            cardValue: 'Skip',
+            seatIndex: skippedSeat.index,
+          });
+          s.message = `${skippedSeat.name} is IMMUNE (Big P) — Skip blocked! ${skippedSeat.name}'s turn.`;
+          scheduleNextTurn(skippedIdx, 850);
+        } else {
+          const nextIdx = advanceSoloIndex(s, 2);
+          const nextSeat = s.seats[nextIdx];
+          s.message = penalizedUno
+            ? `Forgot UNO (+2)! ${skippedSeat.name} skipped.`
+            : `${skippedSeat.name} skipped!`;
+          scheduleNextTurn(
+            nextIdx,
+            800,
+            nextIdx === 0 ? 'Your turn again!' : `${nextSeat.name}'s turn (${chosenColor}).`
+          );
+        }
       } else if (card.value === 'Reverse') {
         if (aliveCount <= 2) {
-          s.message = penalizedUno
-            ? 'Forgot UNO (+2)! Reversed back — play again.'
-            : 'Reversed — play again!';
-          scheduleNextTurn(0, 800, 'Your turn again!');
+          const oppSeat = s.seats.find((seat) => !seat.eliminated && seat.index !== selfSeat.index);
+          if (oppSeat && isSoloSeatImmune(oppSeat)) {
+            effects.push({
+              kind: 'immune_block',
+              whoName: oppSeat.name,
+              cardValue: 'Reverse',
+              seatIndex: oppSeat.index,
+            });
+            s.message = `${oppSeat.name} is IMMUNE (Big P) — Reverse skip blocked! ${oppSeat.name}'s turn.`;
+            scheduleNextTurn(oppSeat.index, 850);
+          } else {
+            s.message = penalizedUno
+              ? 'Forgot UNO (+2)! Reversed back — play again.'
+              : 'Reversed — play again!';
+            scheduleNextTurn(0, 800, 'Your turn again!');
+          }
         } else {
           s.direction = s.direction === 1 ? -1 : 1;
           const nextIdx = advanceSoloIndex(s, 1);
@@ -2330,8 +2576,7 @@ export default function App() {
 
       const nextIdx = advanceSoloIndex(s, 1);
       const nextSeat = s.seats[nextIdx];
-      s.turnIndex = nextIdx;
-      s.turn = nextIdx === 0 ? 'host' : 'guest';
+      transitionSoloTurn(s, nextIdx);
       s.message = `You took +${stackCount} cards. ${nextSeat.name}'s turn.`;
       syncSoloToView(effs);
       if (nextSeat.isCpu) {
@@ -2344,8 +2589,7 @@ export default function App() {
       s.drawnUid = null;
       const nextIdx = advanceSoloIndex(s, 1);
       const nextSeat = s.seats[nextIdx];
-      s.turnIndex = nextIdx;
-      s.turn = nextIdx === 0 ? 'host' : 'guest';
+      transitionSoloTurn(s, nextIdx);
       s.message = `You passed. ${nextSeat.name}'s turn.`;
       syncSoloToView();
       if (nextSeat.isCpu) {
@@ -2363,8 +2607,7 @@ export default function App() {
     if (!card) {
       const nextIdx = advanceSoloIndex(s, 1);
       const nextSeat = s.seats[nextIdx];
-      s.turnIndex = nextIdx;
-      s.turn = nextIdx === 0 ? 'host' : 'guest';
+      transitionSoloTurn(s, nextIdx);
       s.message = `No cards left to draw — ${nextSeat.name}'s turn.`;
       syncSoloToView(effects);
       if (nextSeat.isCpu) {
@@ -3739,48 +3982,61 @@ export default function App() {
               className={`block w-full h-full touch-manipulation ${pointerActive ? 'cursor-pointer' : 'cursor-default'}`}
             />
 
-            {activeView && activeView.playerCount === 2 && (
-              <div className="pointer-events-none absolute top-3 left-3 sm:top-5 sm:left-5 flex items-center gap-3">
-                <div
-                  className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
-                  style={{
-                    backgroundColor:
-                      activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
-                        ? 'rgba(238, 63, 79, 0.28)'
-                        : `${activeTheme.surface}e6`,
-                    borderColor:
-                      activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
-                        ? activeTheme.accent
-                        : activeTheme.surfaceBorder,
-                  }}
-                >
-                  {activeView.opponentName.charAt(0).toUpperCase()}
-                </div>
-                <div className="leading-tight">
-                  <div className="text-sm font-semibold text-[#f4f4ed] flex items-center gap-2">
-                    <span>{activeView.opponentName}</span>
-                    {activeView.opponentCount === 1 && (
-                      <span className="text-xs font-bold" style={{ color: activeTheme.accent }}>
-                        UNO!
-                      </span>
-                    )}
+            {activeView && activeView.playerCount === 2 && (() => {
+              const oppSeat =
+                activeView.seats.find((s) => s.index !== activeView.selfIndex) ?? activeView.seats[1];
+              const oppImmunity = !oppSeat?.eliminated ? (oppSeat?.immunityRounds ?? 0) : 0;
+              return (
+                <div className="pointer-events-none absolute top-3 left-3 sm:top-5 sm:left-5 flex items-center gap-3">
+                  <div
+                    className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
+                    style={{
+                      backgroundColor:
+                        activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
+                          ? 'rgba(238, 63, 79, 0.28)'
+                          : `${activeTheme.surface}e6`,
+                      borderColor:
+                        oppImmunity > 0
+                          ? '#fde047'
+                          : activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
+                            ? activeTheme.accent
+                            : activeTheme.surfaceBorder,
+                    }}
+                  >
+                    {activeView.opponentName.charAt(0).toUpperCase()}
                   </div>
-                  <div className="text-xs text-[#9fb3b0] font-mono-tabular">
-                    {activeView.opponentCount} card{activeView.opponentCount === 1 ? '' : 's'}
-                    {(() => {
-                      const limit = getHandLimit(activeView.difficulty);
-                      const warn = limit ? Math.ceil(limit * 0.64) : 0;
-                      return limit !== null && activeView.opponentCount >= warn ? (
-                        <span className="ml-1.5 font-bold text-[#f43f5e]">
-                          ({activeView.opponentCount}/{limit} KO)
+                  <div className="leading-tight">
+                    <div className="text-sm font-semibold text-[#f4f4ed] flex items-center gap-2">
+                      <span>{activeView.opponentName}</span>
+                      {activeView.opponentCount === 1 && (
+                        <span className="text-xs font-bold" style={{ color: activeTheme.accent }}>
+                          UNO!
                         </span>
-                      ) : null;
-                    })()}
-                    {mode === 'multiplayer' && !activeView.opponentConnected ? ' · waiting' : ''}
+                      )}
+                      {oppImmunity > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-amber-400/20 border border-amber-300/60 text-amber-200 font-mono-tabular">
+                          <Shield className="w-3 h-3 text-amber-300" />
+                          <span>{oppImmunity}R</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-[#9fb3b0] font-mono-tabular">
+                      {activeView.opponentCount} card{activeView.opponentCount === 1 ? '' : 's'}
+                      {(() => {
+                        const limit = getHandLimit(activeView.difficulty);
+                        const warn = limit ? Math.ceil(limit * 0.64) : 0;
+                        return limit !== null && activeView.opponentCount >= warn ? (
+                          <span className="ml-1.5 font-bold text-[#f43f5e]">
+                            ({activeView.opponentCount}/{limit} KO)
+                          </span>
+                        ) : null;
+                      })()}
+                      {mode === 'multiplayer' && !activeView.opponentConnected ? ' · waiting' : ''}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {activeView && (
               <div className="md:hidden pointer-events-none absolute top-4 right-4 text-xs font-mono-tabular text-[#d6e2e0]">
@@ -3790,43 +4046,55 @@ export default function App() {
               </div>
             )}
 
-            {activeView && (
-              <div className="pointer-events-none absolute bottom-4 left-3 sm:bottom-6 sm:left-5 hidden sm:flex items-center gap-3">
-                <div
-                  className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
-                  style={{
-                    backgroundColor: isMyTurn
-                      ? 'rgba(47, 134, 240, 0.28)'
-                      : `${activeTheme.surface}e6`,
-                    borderColor: isMyTurn ? activeTheme.accent : activeTheme.surfaceBorder,
-                  }}
-                >
-                  {activeView.selfName.charAt(0).toUpperCase()}
-                </div>
-                <div className="leading-tight">
-                  <div className="text-sm font-semibold text-[#f4f4ed] flex items-center gap-2">
-                    <span>{activeView.selfName}</span>
-                    {activeView.selfHand.length === 1 && (
-                      <span className="text-xs font-bold" style={{ color: activeTheme.accent }}>
-                        UNO!
-                      </span>
-                    )}
+            {activeView && (() => {
+              const selfSeatInfo = activeView.seats[activeView.selfIndex];
+              const selfImmunity = !selfSeatInfo?.eliminated ? (selfSeatInfo?.immunityRounds ?? 0) : 0;
+              return (
+                <div className="pointer-events-none absolute bottom-4 left-3 sm:bottom-6 sm:left-5 hidden sm:flex items-center gap-3">
+                  <div
+                    className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
+                    style={{
+                      backgroundColor:
+                        selfImmunity > 0
+                          ? 'rgba(236, 72, 153, 0.24)'
+                          : isMyTurn
+                            ? 'rgba(47, 134, 240, 0.28)'
+                            : `${activeTheme.surface}e6`,
+                      borderColor:
+                        selfImmunity > 0
+                          ? '#fde047'
+                          : isMyTurn
+                            ? activeTheme.accent
+                            : activeTheme.surfaceBorder,
+                    }}
+                  >
+                    {activeView.selfName.charAt(0).toUpperCase()}
                   </div>
-                  <div className="text-xs text-[#9fb3b0] font-mono-tabular">
-                    {activeView.selfHand.length} card{activeView.selfHand.length === 1 ? '' : 's'}
-                    {(() => {
-                      const limit = getHandLimit(activeView.difficulty);
-                      const warn = limit ? Math.ceil(limit * 0.64) : 0;
-                      return limit !== null && activeView.selfHand.length >= warn ? (
-                        <span className="ml-1.5 font-bold text-[#f43f5e]">
-                          ({activeView.selfHand.length}/{limit} KO)
+                  <div className="leading-tight">
+                    <div className="text-sm font-semibold text-[#f4f4ed] flex items-center gap-2">
+                      <span>{activeView.selfName}</span>
+                      {activeView.selfHand.length === 1 && (
+                        <span className="text-xs font-bold" style={{ color: activeTheme.accent }}>
+                          UNO!
                         </span>
-                      ) : null;
-                    })()}
+                      )}
+                    </div>
+                    <div className="text-xs text-[#9fb3b0] font-mono-tabular">
+                      {activeView.selfHand.length} card{activeView.selfHand.length === 1 ? '' : 's'}
+                      {(() => {
+                        const limit = getHandLimit(activeView.difficulty);
+                        const warn = limit ? Math.ceil(limit * 0.64) : 0;
+                        return limit !== null && activeView.selfHand.length >= warn ? (
+                          <span className="ml-1.5 font-bold text-[#f43f5e]">
+                            ({activeView.selfHand.length}/{limit} KO)
+                          </span>
+                        ) : null;
+                      })()}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {activeView && screen === 'PLAYING' && (() => {
               const isWaitingLobby = mode === 'multiplayer' && activeView.turn === 'waiting';
@@ -3914,7 +4182,10 @@ export default function App() {
                 );
               }
 
-              const selfEliminated = Boolean(activeView.seats[activeView.selfIndex]?.eliminated);
+              const selfSeatInfo = activeView.seats[activeView.selfIndex];
+              const selfImmunityRounds =
+                !selfSeatInfo?.eliminated ? (selfSeatInfo?.immunityRounds ?? 0) : 0;
+              const selfEliminated = Boolean(selfSeatInfo?.eliminated);
               const hasStack = activeView.pendingDrawStack > 0;
               const mustCallUno =
                 !selfEliminated &&
@@ -3942,7 +4213,26 @@ export default function App() {
                     }`}
                     style={hudTop !== null ? { top: `${hudTop}px` } : undefined}
                   >
-                    <div className="pointer-events-auto flex items-center justify-center gap-2">
+                    <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2">
+                      {selfImmunityRounds > 0 && (
+                        <motion.div
+                          initial={{ opacity: 0, scale: 0.9 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          className="h-9 sm:h-10 px-3.5 rounded-xl border text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shadow-lg backdrop-blur-sm"
+                          style={{
+                            background: 'linear-gradient(135deg, rgba(80, 20, 48, 0.92), rgba(131, 24, 67, 0.92))',
+                            borderColor: '#fde047',
+                            color: '#fef08a',
+                          }}
+                          title="Big P Immunity active — immune to all power cards"
+                          aria-label={`Big P immunity active: ${selfImmunityRounds} rounds remaining`}
+                        >
+                          <Shield className="w-4 h-4 text-[#fde047] shrink-0" />
+                          <span className="font-mono-tabular">
+                            BIG P IMMUNE · {selfImmunityRounds} {selfImmunityRounds === 1 ? 'ROUND' : 'ROUNDS'}
+                          </span>
+                        </motion.div>
+                      )}
                       {selfEliminated ? (
                         <div className="flex items-center gap-2">
                           <div className="h-9 sm:h-10 px-4 rounded-xl border border-[#f43f5e]/50 bg-[#881337]/80 text-[#ffe4e6] text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-lg backdrop-blur-sm">
@@ -4291,7 +4581,9 @@ export default function App() {
           const prompt = activeView.pendingRizzPrompt!;
           const isBusy = rizzBusyPromptId === prompt.promptId;
           const rizzArt = getBomboclattCardArtUrl('Rizzler Arvin');
-          const handCards = activeView.selfHand ?? [];
+          const rawHandCards = activeView.selfHand ?? [];
+          const nonBigPCards = rawHandCards.filter((c) => c.value !== 'Big P');
+          const handCards = nonBigPCards.length > 0 ? nonBigPCards : rawHandCards;
           const pickedUid =
             selectedRizzCardUid !== null && handCards.some((c) => c.uid === selectedRizzCardUid)
               ? selectedRizzCardUid
@@ -4941,6 +5233,12 @@ export default function App() {
                             {isSelf && (
                               <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-[#d6e2e0]">
                                 You
+                              </span>
+                            )}
+                            {!seat.eliminated && (seat.immunityRounds ?? 0) > 0 && (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200 border border-amber-300/40 font-mono-tabular">
+                                <Shield className="w-2.5 h-2.5 text-amber-300" />
+                                {seat.immunityRounds}R
                               </span>
                             )}
                           </div>

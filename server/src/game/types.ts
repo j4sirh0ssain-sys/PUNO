@@ -65,6 +65,7 @@ export interface SeatInfo {
   cardCount: number;
   unoArmed: boolean;
   eliminated: boolean;
+  immunityRounds?: number;
   score: number;
   kickVotes?: number;
   kickVotesRequired?: number;
@@ -174,6 +175,18 @@ export type EffectEvent =
       victimIndex?: number;
     }
   | {
+      kind: 'big_p_immunity';
+      whoName: string;
+      rounds: number;
+      seatIndex?: number;
+    }
+  | {
+      kind: 'immune_block';
+      whoName: string;
+      cardValue: string;
+      seatIndex?: number;
+    }
+  | {
       kind: 'win';
       winnerRole: PlayerRole;
       winnerIndex?: number;
@@ -184,6 +197,7 @@ export type EffectEvent =
       kind: 'deal';
       isJasirBoost: boolean;
       isCustomGrant?: boolean;
+      isBigPGrant?: boolean;
       difficulty?: DifficultyLevel;
     };
 

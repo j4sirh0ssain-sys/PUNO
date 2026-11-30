@@ -11,6 +11,7 @@ import {
   dealRoundMulti,
   drawColorRoulette,
   drawOneFromDeck,
+  getBigPImmunityRounds,
   getDrawAmount,
   getHandLimit,
   getNextAliveSeatIndex,
@@ -57,6 +58,7 @@ interface ServerSeat {
   hand: Card[];
   unoArmed: boolean;
   eliminated: boolean;
+  immunityRounds: number;
   score: number;
 }
 
@@ -290,6 +292,7 @@ export function attachMultiplayerServer(
       hand: dealt.hands[idx] ?? [],
       unoArmed: false,
       eliminated: false,
+      immunityRounds: 0,
       score: 0,
     }));
 
@@ -349,6 +352,36 @@ export function attachMultiplayerServer(
     return getNextAliveSeatIndex(flags, room.turnIndex, room.direction, steps);
   }
 
+  function isSeatImmune(seat: ServerSeat | undefined): boolean {
+    return Boolean(seat && !seat.eliminated && seat.immunityRounds > 0);
+  }
+
+  function transitionRoomTurn(room: RoomState, nextIdx: number): void {
+    const prevIdx = room.turnIndex;
+    room.turnIndex = nextIdx;
+    if (nextIdx !== prevIdx) {
+      const nextSeat = room.seats[nextIdx];
+      if (nextSeat && !nextSeat.eliminated && nextSeat.immunityRounds > 0) {
+        nextSeat.immunityRounds = Math.max(0, nextSeat.immunityRounds - 1);
+      }
+    }
+    room.turn = nextIdx === 0 ? 'host' : 'guest';
+  }
+
+  function findFirstImmuneAliveAhead(room: RoomState, fromIndex: number): number | null {
+    const total = room.seats.length;
+    let idx = fromIndex;
+    for (let step = 0; step < total; step++) {
+      idx = (idx + room.direction + total) % total;
+      if (idx === fromIndex) break;
+      const seat = room.seats[idx];
+      if (seat && !seat.eliminated && isSeatImmune(seat)) {
+        return idx;
+      }
+    }
+    return null;
+  }
+
   function buildView(room: RoomState, seatIndex: number): ClientGameView {
     const selfSeat = room.seats[seatIndex] ?? room.seats[0];
     const selfRole: PlayerRole = seatIndex === 0 ? 'host' : 'guest';
@@ -371,6 +404,7 @@ export function attachMultiplayerServer(
         cardCount: s.hand.length,
         unoArmed: s.unoArmed,
         eliminated: s.eliminated,
+        immunityRounds: s.immunityRounds,
         score: s.score,
         kickVotes: voterSet ? voterSet.size : 0,
         kickVotesRequired,
@@ -513,7 +547,7 @@ export function attachMultiplayerServer(
   function recycleHandToDeck(room: RoomState, hand: Card[]): void {
     if (hand.length === 0) return;
     const filtered = hand.splice(0, hand.length).filter(
-      (c) => !(room.goonerSurjoUsed && c.value === 'Gooner Surjo')
+      (c) => c.value !== 'Big P' && !(room.goonerSurjoUsed && c.value === 'Gooner Surjo')
     );
     if (filtered.length > 0) {
       room.deck.unshift(...filtered);
@@ -553,6 +587,11 @@ export function attachMultiplayerServer(
     timedOutSeat.unoArmed = false;
     room.drawnUid = null;
 
+    if (room.pendingDrawStack > 0 && isSeatImmune(timedOutSeat)) {
+      room.pendingDrawStack = 0;
+      room.pendingDrawMin = 0;
+    }
+
     if (room.pendingDrawStack > 0) {
       const stackCount = room.pendingDrawStack;
       const effs: EffectEvent[] = [
@@ -568,8 +607,7 @@ export function attachMultiplayerServer(
 
       if (handleMercyKnockout(room, timedOutSeat, effs)) return;
 
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      transitionRoomTurn(room, advanceTurn(room, 1));
       const nextSeat = room.seats[room.turnIndex];
       room.message = `${timedOutSeat.name} timed out (+${stackCount} cards) — ${nextSeat.name}'s turn.`;
       scheduleCpuIfNeeded(room);
@@ -577,8 +615,7 @@ export function attachMultiplayerServer(
       return;
     }
 
-    room.turnIndex = advanceTurn(room, 1);
-    room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+    transitionRoomTurn(room, advanceTurn(room, 1));
     const nextSeat = room.seats[room.turnIndex];
     room.message = `${timedOutSeat.name} timed out — ${nextSeat.name}'s turn.`;
     scheduleCpuIfNeeded(room);
@@ -667,6 +704,7 @@ export function attachMultiplayerServer(
   ): void {
     seat.eliminated = false;
     seat.unoArmed = false;
+    seat.immunityRounds = 0;
     shuffle(room.deck);
     let reshuffledAny = false;
     let drawn = 0;
@@ -693,6 +731,7 @@ export function attachMultiplayerServer(
       return false;
     }
     loserSeat.eliminated = true;
+    loserSeat.immunityRounds = 0;
     recycleHandToDeck(room, loserSeat.hand);
     const alive = getAliveSeats(room);
     if (alive.length <= 1) {
@@ -704,10 +743,8 @@ export function attachMultiplayerServer(
       room.pendingDrawStack = 0;
       room.pendingDrawMin = 0;
       room.drawnUid = null;
-      if (room.turnIndex === loserSeat.index) {
-        room.turnIndex = advanceTurn(room, 1);
-      }
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      const nextIdx = room.turnIndex === loserSeat.index ? advanceTurn(room, 1) : room.turnIndex;
+      transitionRoomTurn(room, nextIdx);
       const nextSeat = room.seats[room.turnIndex];
       room.message = `MERCY RESET! ${loserSeat.name} hit ${limit}+ cards (+1 pt ${survivor.name}) — fresh 7 cards! ${nextSeat.name}'s turn.`;
       scheduleCpuIfNeeded(room);
@@ -723,10 +760,8 @@ export function attachMultiplayerServer(
       return true;
     }
 
-    if (room.turnIndex === loserSeat.index) {
-      room.turnIndex = advanceTurn(room, 1);
-    }
-    room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+    const nextIdx = room.turnIndex === loserSeat.index ? advanceTurn(room, 1) : room.turnIndex;
+    transitionRoomTurn(room, nextIdx);
     const nextSeat = room.seats[room.turnIndex];
     room.message = `KNOCKOUT! ${loserSeat.name} hit ${limit}+ cards! ${nextSeat.name}'s turn.`;
     scheduleCpuIfNeeded(room);
@@ -765,8 +800,15 @@ export function attachMultiplayerServer(
         typeof chosenCardUid === 'number'
           ? targetSeat.hand.findIndex((c) => c.uid === chosenCardUid)
           : -1;
+      const giftableIndices = targetSeat.hand
+        .map((c, i) => (c.value !== 'Big P' ? i : -1))
+        .filter((i) => i >= 0);
       const pickIdx =
-        requestedIdx !== -1 ? requestedIdx : Math.floor(Math.random() * targetSeat.hand.length);
+        requestedIdx !== -1 && targetSeat.hand[requestedIdx]?.value !== 'Big P'
+          ? requestedIdx
+          : giftableIndices.length > 0
+            ? giftableIndices[Math.floor(Math.random() * giftableIndices.length)]
+            : Math.floor(Math.random() * targetSeat.hand.length);
       const [gifted] = targetSeat.hand.splice(pickIdx, 1);
       fromSeat.hand.push(gifted);
       effects.push({
@@ -807,8 +849,7 @@ export function attachMultiplayerServer(
       room.seats[pending.nextTurnIndex] && !room.seats[pending.nextTurnIndex].eliminated
         ? pending.nextTurnIndex
         : advanceTurn(room, 1);
-    room.turnIndex = nextIdx;
-    room.turn = nextIdx === 0 ? 'host' : 'guest';
+    transitionRoomTurn(room, nextIdx);
     const nextSeat = room.seats[nextIdx];
     room.message = `${room.message} ${nextSeat ? `${nextSeat.name}'s turn.` : ''}`.trim();
     scheduleCpuIfNeeded(room);
@@ -900,235 +941,310 @@ export function attachMultiplayerServer(
     const aliveSeats = getAliveSeats(room);
     const aliveCount = aliveSeats.length;
     const aliveOpponents = aliveSeats.filter((s) => s.index !== activeSeat.index);
+    const vulnerableOpponents = aliveOpponents.filter((s) => !isSeatImmune(s));
     const drawAmount = getDrawAmount(card);
 
-    if (card.value === 'Rizzler Arvin') {
-      const targetSeat =
-        aliveOpponents.length > 0
-          ? aliveOpponents[Math.floor(Math.random() * aliveOpponents.length)]
-          : null;
-      const line = RIZZ_PICKUP_LINES[Math.floor(Math.random() * RIZZ_PICKUP_LINES.length)];
-      if (!targetSeat) {
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-        room.message = `${activeSeat.name} dropped Rizzler Arvin (${chosenColor})!`;
-      } else if (targetSeat.isCpu) {
-        const accepted = targetSeat.hand.length > 0 && Math.random() < 0.45;
-        if (accepted) {
-          const pickIdx = Math.floor(Math.random() * targetSeat.hand.length);
-          const [gifted] = targetSeat.hand.splice(pickIdx, 1);
-          activeSeat.hand.push(gifted);
+    if (card.value === 'Big P') {
+      const rounds = getBigPImmunityRounds(room.difficulty);
+      activeSeat.immunityRounds = rounds;
+      sharedEffects.push({
+        kind: 'big_p_immunity',
+        whoName: activeSeat.name,
+        rounds,
+        seatIndex: activeSeat.index,
+      });
+      transitionRoomTurn(room, advanceTurn(room, 1));
+      const nextSeat = room.seats[room.turnIndex];
+      room.message =
+        (penalizedUno ? `${activeSeat.name} forgot UNO (+2)! ` : '') +
+        `BIG P! ${activeSeat.name} is immune to all power cards for ${rounds} rounds! ${nextSeat.name}'s turn.`;
+    } else if (card.value === 'Rizzler Arvin') {
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Rizzler Arvin',
+          seatIndex: shielded.index,
+        });
+        transitionRoomTurn(room, advanceTurn(room, 1));
+        const nextSeat = room.seats[room.turnIndex];
+        room.message = `${shielded.name} is IMMUNE (Big P) — Rizzler Arvin blocked! ${nextSeat.name}'s turn.`;
+      } else {
+        const targetSeat =
+          vulnerableOpponents.length > 0
+            ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
+            : null;
+        const line = RIZZ_PICKUP_LINES[Math.floor(Math.random() * RIZZ_PICKUP_LINES.length)];
+        if (!targetSeat) {
+          transitionRoomTurn(room, advanceTurn(room, 1));
+          room.message = `${activeSeat.name} dropped Rizzler Arvin (${chosenColor})!`;
+        } else if (targetSeat.isCpu) {
+          const giftableIndices = targetSeat.hand
+            .map((c, i) => (c.value !== 'Big P' ? i : -1))
+            .filter((i) => i >= 0);
+          const accepted = giftableIndices.length > 0 && Math.random() < 0.45;
+          if (accepted) {
+            const pickIdx = giftableIndices[Math.floor(Math.random() * giftableIndices.length)];
+            const [gifted] = targetSeat.hand.splice(pickIdx, 1);
+            activeSeat.hand.push(gifted);
+            sharedEffects.push({
+              kind: 'rizz_line',
+              fromName: activeSeat.name,
+              targetName: targetSeat.name,
+              line,
+              accepted: true,
+              seatIndex: activeSeat.index,
+              targetIndex: targetSeat.index,
+            });
+            if (targetSeat.hand.length === 0) {
+              finishRoundWithWinner(
+                room,
+                targetSeat,
+                `${targetSeat.name} accepted Rizzler Arvin 👍 and gave away its last card!`,
+                perSeatEffects
+              );
+              return;
+            }
+            if (handleMercyKnockout(room, activeSeat, perSeatEffects(activeSeat.index))) return;
+          } else {
+            sharedEffects.push({
+              kind: 'rizz_line',
+              fromName: activeSeat.name,
+              targetName: targetSeat.name,
+              line,
+              accepted: false,
+              seatIndex: activeSeat.index,
+              targetIndex: targetSeat.index,
+            });
+          }
+          transitionRoomTurn(room, advanceTurn(room, 1));
+          const nextSeat = room.seats[room.turnIndex];
+          room.message = accepted
+            ? `${activeSeat.name} rizzed ${targetSeat.name} 👍 (+1 card)! ${nextSeat.name}'s turn.`
+            : `${targetSeat.name} curved ${activeSeat.name}'s rizz 👎! ${nextSeat.name}'s turn.`;
+        } else {
+          clearCpuTimer(room);
+          clearTurnTimer(room);
+          clearPendingRizz(room);
+          const promptId = crypto.randomUUID();
+          const nextTurnIndex = advanceTurn(room, 1);
+          const timer = setTimeout(() => {
+            resolveRizzPrompt(room, promptId, false);
+          }, RIZZ_PROMPT_TIMEOUT_MS);
+          room.pendingRizz = {
+            promptId,
+            fromIndex: activeSeat.index,
+            targetIndex: targetSeat.index,
+            line,
+            nextTurnIndex,
+            chosenColor,
+            timer,
+          };
+          room.turn = 'busy';
+          room.message = `${activeSeat.name} sent a Rizzler Arvin pickup line to ${targetSeat.name}...`;
           sharedEffects.push({
             kind: 'rizz_line',
             fromName: activeSeat.name,
             targetName: targetSeat.name,
             line,
-            accepted: true,
             seatIndex: activeSeat.index,
             targetIndex: targetSeat.index,
           });
-          if (targetSeat.hand.length === 0) {
-            finishRoundWithWinner(
-              room,
-              targetSeat,
-              `${targetSeat.name} accepted Rizzler Arvin 👍 and gave away its last card!`,
-              perSeatEffects
-            );
-            return;
-          }
-          if (handleMercyKnockout(room, activeSeat, perSeatEffects(activeSeat.index))) return;
-        } else {
-          sharedEffects.push({
-            kind: 'rizz_line',
-            fromName: activeSeat.name,
+          broadcastRoom(room, perSeatEffects);
+          return;
+        }
+      }
+    } else if (card.value === 'Rafath Kauwa') {
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Rafath Kauwa',
+          seatIndex: shielded.index,
+        });
+        transitionRoomTurn(room, advanceTurn(room, 1));
+        const nextSeat = room.seats[room.turnIndex];
+        room.message = `${shielded.name} is IMMUNE (Big P) — Rafath Kauwa blocked! ${nextSeat.name}'s turn.`;
+      } else {
+        const targetSeat =
+          vulnerableOpponents.length > 0
+            ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
+            : null;
+        if (targetSeat) {
+          room.peekState = {
+            viewerIndex: activeSeat.index,
+            targetIndex: targetSeat.index,
             targetName: targetSeat.name,
-            line,
-            accepted: false,
+            cards: [...targetSeat.hand],
+            expiresAt: Date.now() + RAFATH_PEEK_DURATION_MS,
+          };
+          sharedEffects.push({
+            kind: 'crow_feathers',
+            whoName: activeSeat.name,
+            targetName: targetSeat.name,
             seatIndex: activeSeat.index,
             targetIndex: targetSeat.index,
           });
         }
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 1));
         const nextSeat = room.seats[room.turnIndex];
-        room.message = accepted
-          ? `${activeSeat.name} rizzed ${targetSeat.name} 👍 (+1 card)! ${nextSeat.name}'s turn.`
-          : `${targetSeat.name} curved ${activeSeat.name}'s rizz 👎! ${nextSeat.name}'s turn.`;
-      } else {
-        clearCpuTimer(room);
-        clearTurnTimer(room);
-        clearPendingRizz(room);
-        const promptId = crypto.randomUUID();
-        const nextTurnIndex = advanceTurn(room, 1);
-        const timer = setTimeout(() => {
-          resolveRizzPrompt(room, promptId, false);
-        }, RIZZ_PROMPT_TIMEOUT_MS);
-        room.pendingRizz = {
-          promptId,
-          fromIndex: activeSeat.index,
-          targetIndex: targetSeat.index,
-          line,
-          nextTurnIndex,
-          chosenColor,
-          timer,
-        };
-        room.turn = 'busy';
-        room.message = `${activeSeat.name} sent a Rizzler Arvin pickup line to ${targetSeat.name}...`;
-        sharedEffects.push({
-          kind: 'rizz_line',
-          fromName: activeSeat.name,
-          targetName: targetSeat.name,
-          line,
-          seatIndex: activeSeat.index,
-          targetIndex: targetSeat.index,
-        });
-        broadcastRoom(room, perSeatEffects);
-        return;
+        room.message = targetSeat
+          ? `KAAAW! ${activeSeat.name} used Rafath Kauwa to spy on ${targetSeat.name}'s cards (7.5s)! ${nextSeat.name}'s turn.`
+          : `KAAAW! ${activeSeat.name} summoned Rafath Kauwa! ${nextSeat.name}'s turn.`;
       }
-    } else if (card.value === 'Rafath Kauwa') {
-      const targetSeat =
-        aliveOpponents.length > 0
-          ? aliveOpponents[Math.floor(Math.random() * aliveOpponents.length)]
-          : null;
-      if (targetSeat) {
-        room.peekState = {
-          viewerIndex: activeSeat.index,
-          targetIndex: targetSeat.index,
-          targetName: targetSeat.name,
-          cards: [...targetSeat.hand],
-          expiresAt: Date.now() + RAFATH_PEEK_DURATION_MS,
-        };
-        sharedEffects.push({
-          kind: 'crow_feathers',
-          whoName: activeSeat.name,
-          targetName: targetSeat.name,
-          seatIndex: activeSeat.index,
-          targetIndex: targetSeat.index,
-        });
-      }
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-      const nextSeat = room.seats[room.turnIndex];
-      room.message = targetSeat
-        ? `KAAAW! ${activeSeat.name} used Rafath Kauwa to spy on ${targetSeat.name}'s cards (7.5s)! ${nextSeat.name}'s turn.`
-        : `KAAAW! ${activeSeat.name} summoned Rafath Kauwa! ${nextSeat.name}'s turn.`;
     } else if (card.value === 'Gooner Surjo') {
       if (room.goonerSurjoUsed) {
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 1));
         const nextSeat = room.seats[room.turnIndex];
         room.message = `Gooner Surjo was already used this game! ${nextSeat.name}'s turn.`;
       } else {
         room.goonerSurjoUsed = true;
-        const targetSeat =
-          aliveOpponents.length > 0
-            ? aliveOpponents[Math.floor(Math.random() * aliveOpponents.length)]
-            : null;
-        if (targetSeat) {
-          targetSeat.eliminated = true;
-          recycleHandToDeck(room, targetSeat.hand);
-          const remaining = getAliveSeats(room);
-          if (remaining.length <= 1) {
-            const survivor = remaining[0] ?? activeSeat;
-            finishRoundWithWinner(
-              room,
-              survivor,
-              `GOONER SURJO! ${targetSeat.name} eliminated — ${survivor.name} wins!`,
-              (seatIdx) => [
-                ...perSeatEffects(seatIdx),
-                {
-                  kind: 'surjo_ko',
-                  whoName: activeSeat.name,
-                  targetName: targetSeat.name,
-                  isSelfLoser: targetSeat.index === seatIdx,
-                  seatIndex: activeSeat.index,
-                  targetIndex: targetSeat.index,
-                },
-              ]
-            );
+        if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+          const shielded = aliveOpponents[0];
+          sharedEffects.push({
+            kind: 'immune_block',
+            whoName: shielded.name,
+            cardValue: 'Gooner Surjo',
+            seatIndex: shielded.index,
+          });
+          transitionRoomTurn(room, advanceTurn(room, 1));
+          const nextSeat = room.seats[room.turnIndex];
+          room.message = `${shielded.name} is IMMUNE (Big P) — Gooner Surjo blocked! ${nextSeat.name}'s turn.`;
+        } else {
+          const targetSeat =
+            vulnerableOpponents.length > 0
+              ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
+              : null;
+          if (targetSeat) {
+            targetSeat.eliminated = true;
+            targetSeat.immunityRounds = 0;
+            recycleHandToDeck(room, targetSeat.hand);
+            const remaining = getAliveSeats(room);
+            if (remaining.length <= 1) {
+              const survivor = remaining[0] ?? activeSeat;
+              finishRoundWithWinner(
+                room,
+                survivor,
+                `GOONER SURJO! ${targetSeat.name} eliminated — ${survivor.name} wins!`,
+                (seatIdx) => [
+                  ...perSeatEffects(seatIdx),
+                  {
+                    kind: 'surjo_ko',
+                    whoName: activeSeat.name,
+                    targetName: targetSeat.name,
+                    isSelfLoser: targetSeat.index === seatIdx,
+                    seatIndex: activeSeat.index,
+                    targetIndex: targetSeat.index,
+                  },
+                ]
+              );
+              return;
+            }
+            transitionRoomTurn(room, advanceTurn(room, 1));
+            const nextSeat = room.seats[room.turnIndex];
+            room.message = `GOONER SURJO! ${targetSeat.name} eliminated! ${nextSeat.name}'s turn.`;
+            scheduleCpuIfNeeded(room);
+            broadcastRoom(room, (seatIdx) => [
+              ...perSeatEffects(seatIdx),
+              {
+                kind: 'surjo_ko',
+                whoName: activeSeat.name,
+                targetName: targetSeat.name,
+                isSelfLoser: targetSeat.index === seatIdx,
+                seatIndex: activeSeat.index,
+                targetIndex: targetSeat.index,
+              },
+            ]);
             return;
           }
-          room.turnIndex = advanceTurn(room, 1);
-          room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+          transitionRoomTurn(room, advanceTurn(room, 1));
+          room.message = `Gooner Surjo played!`;
+        }
+      }
+    } else if (card.value === 'Toothpick Alif') {
+      if (aliveOpponents.length > 0 && vulnerableOpponents.length === 0) {
+        const shielded = aliveOpponents[0];
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: shielded.name,
+          cardValue: 'Toothpick Alif',
+          seatIndex: shielded.index,
+        });
+        transitionRoomTurn(room, advanceTurn(room, 1));
+        const nextSeat = room.seats[room.turnIndex];
+        room.message = `${shielded.name} is IMMUNE (Big P) — Toothpick Alif blocked! ${nextSeat.name}'s turn.`;
+      } else {
+        const candidates = vulnerableOpponents.filter((opp) =>
+          opp.hand.some((c) => POWER_CARD_VALUES.has(c.value))
+        );
+        if (candidates.length > 0) {
+          const victimSeat = candidates[Math.floor(Math.random() * candidates.length)];
+          const powerIndices = victimSeat.hand
+            .map((c, i) => (POWER_CARD_VALUES.has(c.value) ? i : -1))
+            .filter((i) => i >= 0);
+          const stealIdx = powerIndices[Math.floor(Math.random() * powerIndices.length)];
+          const [stolenCard] = victimSeat.hand.splice(stealIdx, 1);
+          activeSeat.hand.push(stolenCard);
+
+          if (victimSeat.hand.length === 0) {
+            const rep = drawWithUniqueSurjoGuard(room, victimSeat.hand);
+            if (rep.reshuffled) sharedEffects.push({ kind: 'reshuffle' });
+            if (rep.card) sharedEffects.push({ kind: 'seat_draw', seatIndex: victimSeat.index, count: 1 });
+          }
+
+          if (handleMercyKnockout(room, activeSeat, perSeatEffects(activeSeat.index))) return;
+
+          transitionRoomTurn(room, advanceTurn(room, 1));
           const nextSeat = room.seats[room.turnIndex];
-          room.message = `GOONER SURJO! ${targetSeat.name} eliminated! ${nextSeat.name}'s turn.`;
+          room.message = `TOOTHPICK ALIF! ${activeSeat.name} stole a power card from ${victimSeat.name}! ${nextSeat.name}'s turn.`;
           scheduleCpuIfNeeded(room);
           broadcastRoom(room, (seatIdx) => [
             ...perSeatEffects(seatIdx),
             {
-              kind: 'surjo_ko',
-              whoName: activeSeat.name,
-              targetName: targetSeat.name,
-              isSelfLoser: targetSeat.index === seatIdx,
-              seatIndex: activeSeat.index,
-              targetIndex: targetSeat.index,
+              kind: 'steal_power',
+              thiefName: activeSeat.name,
+              victimName: victimSeat.name,
+              stolenCard:
+                seatIdx === activeSeat.index || seatIdx === victimSeat.index
+                  ? stolenCard
+                  : undefined,
+              thiefIndex: activeSeat.index,
+              victimIndex: victimSeat.index,
             },
           ]);
           return;
         }
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-        room.message = `Gooner Surjo played!`;
-      }
-    } else if (card.value === 'Toothpick Alif') {
-      const candidates = aliveOpponents.filter((opp) =>
-        opp.hand.some((c) => POWER_CARD_VALUES.has(c.value))
-      );
-      if (candidates.length > 0) {
-        const victimSeat = candidates[Math.floor(Math.random() * candidates.length)];
-        const powerIndices = victimSeat.hand
-          .map((c, i) => (POWER_CARD_VALUES.has(c.value) ? i : -1))
-          .filter((i) => i >= 0);
-        const stealIdx = powerIndices[Math.floor(Math.random() * powerIndices.length)];
-        const [stolenCard] = victimSeat.hand.splice(stealIdx, 1);
-        activeSeat.hand.push(stolenCard);
-
-        if (victimSeat.hand.length === 0) {
-          const rep = drawWithUniqueSurjoGuard(room, victimSeat.hand);
-          if (rep.reshuffled) sharedEffects.push({ kind: 'reshuffle' });
-          if (rep.card) sharedEffects.push({ kind: 'seat_draw', seatIndex: victimSeat.index, count: 1 });
-        }
-
-        if (handleMercyKnockout(room, activeSeat, perSeatEffects(activeSeat.index))) return;
-
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 1));
         const nextSeat = room.seats[room.turnIndex];
-        room.message = `TOOTHPICK ALIF! ${activeSeat.name} stole a power card from ${victimSeat.name}! ${nextSeat.name}'s turn.`;
-        scheduleCpuIfNeeded(room);
-        broadcastRoom(room, (seatIdx) => [
-          ...perSeatEffects(seatIdx),
-          {
-            kind: 'steal_power',
-            thiefName: activeSeat.name,
-            victimName: victimSeat.name,
-            stolenCard:
-              seatIdx === activeSeat.index || seatIdx === victimSeat.index
-                ? stolenCard
-                : undefined,
-            thiefIndex: activeSeat.index,
-            victimIndex: victimSeat.index,
-          },
-        ]);
-        return;
+        sharedEffects.push({
+          kind: 'banner',
+          text: 'NO POWER CARDS TO STEAL!',
+          color: '#eab308',
+          size: 0.6,
+          dur: 1.0,
+        });
+        room.message = `Toothpick Alif found no power cards to steal! ${nextSeat.name}'s turn.`;
       }
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-      const nextSeat = room.seats[room.turnIndex];
-      sharedEffects.push({
-        kind: 'banner',
-        text: 'NO POWER CARDS TO STEAL!',
-        color: '#eab308',
-        size: 0.6,
-        dur: 1.0,
-      });
-      room.message = `Toothpick Alif found no power cards to steal! ${nextSeat.name}'s turn.`;
     } else if (drawAmount > 0) {
-      if (isNoMercyRuleset(room.difficulty)) {
+      const victimIndex = advanceTurn(room, 1);
+      const victimSeat = room.seats[victimIndex];
+      if (isSeatImmune(victimSeat)) {
+        room.pendingDrawStack = 0;
+        room.pendingDrawMin = 0;
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: victimSeat.name,
+          cardValue: card.value,
+          seatIndex: victimSeat.index,
+        });
+        transitionRoomTurn(room, victimIndex);
+        room.message = `${victimSeat.name} is IMMUNE (Big P) — ${card.value} blocked! ${victimSeat.name}'s turn.`;
+      } else if (isNoMercyRuleset(room.difficulty)) {
         room.pendingDrawStack += drawAmount;
         room.pendingDrawMin = room.difficulty === 'bomboclatt' ? 2 : drawAmount;
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, victimIndex);
         const targetSeat = room.seats[room.turnIndex];
         room.message = penalizedUno
           ? `${activeSeat.name} forgot UNO (+2)! ${targetSeat.name}: ${
@@ -1138,8 +1254,6 @@ export function attachMultiplayerServer(
               room.difficulty === 'bomboclatt' ? 'stack any + card' : `stack a +${drawAmount}+ card`
             } or take +${room.pendingDrawStack}!`;
       } else {
-        const victimIndex = advanceTurn(room, 1);
-        const victimSeat = room.seats[victimIndex];
         let reshuffledAny = false;
         for (let i = 0; i < drawAmount; i++) {
           const res = drawWithUniqueSurjoGuard(room, victimSeat.hand);
@@ -1147,8 +1261,7 @@ export function attachMultiplayerServer(
         }
         if (reshuffledAny) sharedEffects.push({ kind: 'reshuffle' });
         sharedEffects.push({ kind: 'seat_draw', seatIndex: victimSeat.index, count: drawAmount });
-        room.turnIndex = advanceTurn(room, 2);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 2));
         const nextSeat = room.seats[room.turnIndex];
         room.message = penalizedUno
           ? `${activeSeat.name} forgot UNO (+2)! ${victimSeat.name} draws ${drawAmount}. ${nextSeat.name}'s turn.`
@@ -1157,60 +1270,102 @@ export function attachMultiplayerServer(
     } else if (card.value === 'Roulette') {
       const victimIndex = advanceTurn(room, 1);
       const victimSeat = room.seats[victimIndex];
-      const rRes = drawColorRoulette(room.deck, room.discard, victimSeat.hand, chosenColor);
-      if (rRes.reshuffled) sharedEffects.push({ kind: 'reshuffle' });
-      sharedEffects.push({
-        kind: 'roulette',
-        whoName: victimSeat.name,
-        color: chosenColor,
-        drawnCount: rRes.drawnCount,
-        seatIndex: victimSeat.index,
-      });
-      if (rRes.drawnCount > 0) {
-        sharedEffects.push({ kind: 'seat_draw', seatIndex: victimSeat.index, count: rRes.drawnCount });
-      }
+      if (isSeatImmune(victimSeat)) {
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: victimSeat.name,
+          cardValue: 'Roulette',
+          seatIndex: victimSeat.index,
+        });
+        transitionRoomTurn(room, victimIndex);
+        room.message = `${victimSeat.name} is IMMUNE (Big P) — Color Roulette blocked! ${victimSeat.name}'s turn.`;
+      } else {
+        const rRes = drawColorRoulette(room.deck, room.discard, victimSeat.hand, chosenColor);
+        if (rRes.reshuffled) sharedEffects.push({ kind: 'reshuffle' });
+        sharedEffects.push({
+          kind: 'roulette',
+          whoName: victimSeat.name,
+          color: chosenColor,
+          drawnCount: rRes.drawnCount,
+          seatIndex: victimSeat.index,
+        });
+        if (rRes.drawnCount > 0) {
+          sharedEffects.push({ kind: 'seat_draw', seatIndex: victimSeat.index, count: rRes.drawnCount });
+        }
 
-      if (handleMercyKnockout(room, victimSeat, perSeatEffects(victimSeat.index))) {
-        return;
-      }
+        if (handleMercyKnockout(room, victimSeat, perSeatEffects(victimSeat.index))) {
+          return;
+        }
 
-      room.turnIndex = advanceTurn(room, 2);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-      const nextSeat = room.seats[room.turnIndex];
-      room.message = `${victimSeat.name} drew ${rRes.drawnCount} in Color Roulette! ${nextSeat.name}'s turn.`;
+        transitionRoomTurn(room, advanceTurn(room, 2));
+        const nextSeat = room.seats[room.turnIndex];
+        room.message = `${victimSeat.name} drew ${rRes.drawnCount} in Color Roulette! ${nextSeat.name}'s turn.`;
+      }
     } else if (card.value === 'Skip All') {
-      room.turnIndex = activeSeat.index;
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-      room.message = penalizedUno
-        ? `${activeSeat.name} forgot UNO (+2)! Skip All — ${activeSeat.name} goes again.`
-        : `Skip All! ${activeSeat.name} plays again.`;
+      const immuneStopIdx = findFirstImmuneAliveAhead(room, activeSeat.index);
+      if (immuneStopIdx !== null) {
+        const immuneSeat = room.seats[immuneStopIdx];
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: immuneSeat.name,
+          cardValue: 'Skip All',
+          seatIndex: immuneSeat.index,
+        });
+        transitionRoomTurn(room, immuneStopIdx);
+        room.message = `${immuneSeat.name} is IMMUNE (Big P) — Skip All blocked! ${immuneSeat.name}'s turn.`;
+      } else {
+        transitionRoomTurn(room, activeSeat.index);
+        room.message = penalizedUno
+          ? `${activeSeat.name} forgot UNO (+2)! Skip All — ${activeSeat.name} goes again.`
+          : `Skip All! ${activeSeat.name} plays again.`;
+      }
     } else if (card.value === 'Skip') {
-      const skippedSeat = room.seats[advanceTurn(room, 1)];
-      room.turnIndex = advanceTurn(room, 2);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-      const nextSeat = room.seats[room.turnIndex];
-      room.message = penalizedUno
-        ? `${activeSeat.name} forgot UNO (+2)! ${skippedSeat.name} skipped — ${nextSeat.name}'s turn.`
-        : `${skippedSeat.name} skipped! ${nextSeat.name}'s turn.`;
+      const skippedIdx = advanceTurn(room, 1);
+      const skippedSeat = room.seats[skippedIdx];
+      if (isSeatImmune(skippedSeat)) {
+        sharedEffects.push({
+          kind: 'immune_block',
+          whoName: skippedSeat.name,
+          cardValue: 'Skip',
+          seatIndex: skippedSeat.index,
+        });
+        transitionRoomTurn(room, skippedIdx);
+        room.message = `${skippedSeat.name} is IMMUNE (Big P) — Skip blocked! ${skippedSeat.name}'s turn.`;
+      } else {
+        transitionRoomTurn(room, advanceTurn(room, 2));
+        const nextSeat = room.seats[room.turnIndex];
+        room.message = penalizedUno
+          ? `${activeSeat.name} forgot UNO (+2)! ${skippedSeat.name} skipped — ${nextSeat.name}'s turn.`
+          : `${skippedSeat.name} skipped! ${nextSeat.name}'s turn.`;
+      }
     } else if (card.value === 'Reverse') {
       if (aliveCount <= 2) {
-        room.turnIndex = activeSeat.index;
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
-        room.message = penalizedUno
-          ? `${activeSeat.name} forgot UNO (+2)! Reversed back to ${activeSeat.name}.`
-          : `Reversed! ${activeSeat.name} plays again.`;
+        const oppSeat = room.seats.find((s) => !s.eliminated && s.index !== activeSeat.index);
+        if (oppSeat && isSeatImmune(oppSeat)) {
+          sharedEffects.push({
+            kind: 'immune_block',
+            whoName: oppSeat.name,
+            cardValue: 'Reverse',
+            seatIndex: oppSeat.index,
+          });
+          transitionRoomTurn(room, oppSeat.index);
+          room.message = `${oppSeat.name} is IMMUNE (Big P) — Reverse skip blocked! ${oppSeat.name}'s turn.`;
+        } else {
+          transitionRoomTurn(room, activeSeat.index);
+          room.message = penalizedUno
+            ? `${activeSeat.name} forgot UNO (+2)! Reversed back to ${activeSeat.name}.`
+            : `Reversed! ${activeSeat.name} plays again.`;
+        }
       } else {
         room.direction = room.direction === 1 ? -1 : 1;
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 1));
         const nextSeat = room.seats[room.turnIndex];
         room.message = penalizedUno
           ? `${activeSeat.name} forgot UNO (+2)! Direction reversed — ${nextSeat.name}'s turn.`
           : `Direction reversed! ${nextSeat.name}'s turn.`;
       }
     } else {
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      transitionRoomTurn(room, advanceTurn(room, 1));
       const nextSeat = room.seats[room.turnIndex];
       room.message = penalizedUno
         ? `${activeSeat.name} forgot UNO (+2)! ${nextSeat.name}'s turn (${chosenColor}).`
@@ -1224,6 +1379,11 @@ export function attachMultiplayerServer(
   }
 
   function executeCpuTurn(room: RoomState, cpuSeat: ServerSeat): void {
+    if (room.pendingDrawStack > 0 && isSeatImmune(cpuSeat)) {
+      room.pendingDrawStack = 0;
+      room.pendingDrawMin = 0;
+    }
+
     const top = room.discard[room.discard.length - 1];
     const nextAliveIdx = advanceTurn(room, 1);
     const nextAliveCount = room.seats[nextAliveIdx]?.hand.length ?? 7;
@@ -1241,7 +1401,7 @@ export function attachMultiplayerServer(
       const stackCount = room.pendingDrawStack;
       const effs: EffectEvent[] = [];
       for (let i = 0; i < stackCount; i++) {
-        const res = drawOneFromDeck(room.deck, room.discard, cpuSeat.hand);
+        const res = drawWithUniqueSurjoGuard(room, cpuSeat.hand);
         if (res.reshuffled) effs.push({ kind: 'reshuffle' });
       }
       effs.push({ kind: 'seat_draw', seatIndex: cpuSeat.index, count: stackCount });
@@ -1251,8 +1411,7 @@ export function attachMultiplayerServer(
 
       if (handleMercyKnockout(room, cpuSeat, effs)) return;
 
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      transitionRoomTurn(room, advanceTurn(room, 1));
       const nextSeat = room.seats[room.turnIndex];
       room.message = `${cpuSeat.name} took +${stackCount} cards! ${nextSeat.name}'s turn.`;
       scheduleCpuIfNeeded(room);
@@ -1261,7 +1420,7 @@ export function attachMultiplayerServer(
     }
 
     if (!chosen) {
-      const { card, reshuffled } = drawOneFromDeck(room.deck, room.discard, cpuSeat.hand);
+      const { card, reshuffled } = drawWithUniqueSurjoGuard(room, cpuSeat.hand);
       const effs: EffectEvent[] = reshuffled ? [{ kind: 'reshuffle' }] : [];
       if (card) effs.push({ kind: 'seat_draw', seatIndex: cpuSeat.index, count: 1 });
 
@@ -1280,8 +1439,7 @@ export function attachMultiplayerServer(
         }
       }
 
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      transitionRoomTurn(room, advanceTurn(room, 1));
       const nextSeat = room.seats[room.turnIndex];
       room.message = card
         ? `${cpuSeat.name} drew a card. ${nextSeat.name}'s turn.`
@@ -1352,6 +1510,7 @@ export function attachMultiplayerServer(
       s.hand = dealt.hands[idx] ?? [];
       s.unoArmed = false;
       s.eliminated = false;
+      s.immunityRounds = 0;
     });
 
     const readyCount = room.seats.filter((s) => s.clientId !== null || s.isCpu).length;
@@ -1374,6 +1533,7 @@ export function attachMultiplayerServer(
           kind: 'deal',
           isJasirBoost: dealt.jasirSeatIndexes.includes(seatIdx),
           isCustomGrant: dealt.customGrantSeatIndexes.includes(seatIdx),
+          isBigPGrant: dealt.bigPGrantSeatIndexes.includes(seatIdx),
           difficulty: room.difficulty,
         },
         {
@@ -1417,6 +1577,7 @@ export function attachMultiplayerServer(
     targetSeat.isCpu = false;
     targetSeat.name = `Player ${targetSeat.index + 1}`;
     targetSeat.unoArmed = false;
+    targetSeat.immunityRounds = 0;
     targetSeat.score = 0;
 
     const kickText =
@@ -2143,6 +2304,11 @@ export function attachMultiplayerServer(
 
       activeSeat.unoArmed = false;
 
+      if (room.pendingDrawStack > 0 && isSeatImmune(activeSeat)) {
+        room.pendingDrawStack = 0;
+        room.pendingDrawMin = 0;
+      }
+
       if (room.pendingDrawStack > 0) {
         const stackCount = room.pendingDrawStack;
         const effs: EffectEvent[] = [];
@@ -2157,8 +2323,7 @@ export function attachMultiplayerServer(
 
         if (handleMercyKnockout(room, activeSeat, effs)) return;
 
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 1));
         const nextSeat = room.seats[room.turnIndex];
         room.message = `${activeSeat.name} drew ${stackCount} cards! ${nextSeat.name}'s turn.`;
         scheduleCpuIfNeeded(room);
@@ -2180,8 +2345,7 @@ export function attachMultiplayerServer(
       if (handleMercyKnockout(room, activeSeat, effects)) return;
 
       if (!card) {
-        room.turnIndex = advanceTurn(room, 1);
-        room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+        transitionRoomTurn(room, advanceTurn(room, 1));
         room.drawnUid = null;
         const nextSeat = room.seats[room.turnIndex];
         room.message = `Deck empty — turn passes to ${nextSeat.name}.`;
@@ -2216,8 +2380,7 @@ export function attachMultiplayerServer(
 
       room.drawnUid = null;
       activeSeat.unoArmed = false;
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      transitionRoomTurn(room, advanceTurn(room, 1));
       const nextSeat = room.seats[room.turnIndex];
       room.message = `${nextSeat.name}'s turn — color is ${room.currentColor}.`;
       scheduleCpuIfNeeded(room);
