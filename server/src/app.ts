@@ -1672,7 +1672,7 @@ export function attachMultiplayerServer(
       room.message = jasirBoost
         ? `j4s1r POWER-UP: 7 power cards dealt! ${hostSeat.name}'s turn.`
         : room.difficulty === 'bomboclatt'
-          ? `BOMBOCLATT MODE (50-card KO) — ${hostSeat.name}'s turn.`
+          ? `BOMBOCLATT MODE (35-card KO) — ${hostSeat.name}'s turn.`
           : room.difficulty === 'no_mercy'
             ? `NO MERCY active — ${hostSeat.name}'s turn.`
             : `${hostSeat.name}'s turn — match the color or value.`;

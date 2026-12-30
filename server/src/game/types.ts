@@ -42,7 +42,7 @@ export const DRAW_CARD_AMOUNTS: Record<string, number> = {
 };
 
 export const MERCY_HAND_LIMIT = 25;
-export const BOMBOCLATT_HAND_LIMIT = 50;
+export const BOMBOCLATT_HAND_LIMIT = 35;
 
 export interface Card {
   color: CardColor;

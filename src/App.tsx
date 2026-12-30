@@ -11,6 +11,7 @@ import {
   Palette,
   Play,
   QrCode,
+  RefreshCw,
   RotateCcw,
   Shield,
   Skull,
@@ -895,7 +896,7 @@ export default function App() {
             : bigPGrant
               ? `Tuz EXCLUSIVE: Big P granted (${getBigPImmunityRounds(effectiveDiff)}-round immunity)!`
               : effectiveDiff === 'bomboclatt'
-                ? 'BOMBOCLATT MODE — 50-card KO limit & chaos cards!'
+                ? 'BOMBOCLATT MODE — 35-card KO limit & chaos cards!'
                 : effectiveDiff === 'no_mercy'
                   ? 'NO MERCY MODE — 25+ cards = KO!'
                   : `Shuffling & dealing (${effectiveCount} players)...`,
@@ -3408,6 +3409,21 @@ export default function App() {
             {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
           </button>
 
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="h-10 inline-flex items-center gap-1.5 px-3 rounded-xl text-xs sm:text-sm font-semibold text-[#d6e2e0] border transition-colors whitespace-nowrap shrink-0 hover:text-white focus-visible:outline-2 focus-visible:outline-white"
+            style={{
+              backgroundColor: activeTheme.surface,
+              borderColor: activeTheme.surfaceBorder,
+            }}
+            aria-label="Refresh page without restarting the game"
+            title="Refresh site (rejoins your active multiplayer match without restarting)"
+          >
+            <RefreshCw className="w-4 h-4" style={{ color: activeTheme.accent }} />
+            <span className="hidden lg:inline">Refresh</span>
+          </button>
+
           {screen !== 'TITLE_MENU' && mode === 'multiplayer' && multiView && (() => {
             const activeKickVotes = multiView.seats.reduce(
               (sum, s) => sum + (s.kickVotes ?? 0),
@@ -3717,7 +3733,7 @@ export default function App() {
                     <div className="text-[11px] font-medium text-[#8ea5a2]">Hand Limit</div>
                     <div className="mt-0.5 text-sm font-bold font-mono-tabular text-[#f4f4ed]">
                       {difficulty === 'bomboclatt'
-                        ? '50 Cards KO'
+                        ? '35 Cards KO'
                         : difficulty === 'no_mercy'
                           ? '25 Cards KO'
                           : 'Unlimited'}

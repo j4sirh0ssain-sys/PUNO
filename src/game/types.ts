@@ -45,7 +45,7 @@ export const DIFFICULTY_LIST: DifficultyInfo[] = [
     id: 'bomboclatt',
     label: 'Bomboclatt',
     tier: 'Chaotic',
-    summary: 'All No Mercy cards + Rizzler Arvin, Rafath Kauwa, Gooner Surjo & Toothpick Alif · 50-card KO limit',
+    summary: 'All No Mercy cards + Rizzler Arvin, Rafath Kauwa, Gooner Surjo & Toothpick Alif · 35-card KO limit',
     accent: '#d946ef',
     level: 4,
   },
@@ -112,7 +112,7 @@ export const DRAW_CARD_AMOUNTS: Record<string, number> = {
 };
 
 export const MERCY_HAND_LIMIT = 25;
-export const BOMBOCLATT_HAND_LIMIT = 50;
+export const BOMBOCLATT_HAND_LIMIT = 35;
 
 export const COLOR_HEX: Record<CardColor, string> = {
   Red: '#ee3f4f',
