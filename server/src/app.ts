@@ -58,6 +58,7 @@ interface ServerSeat {
   hand: Card[];
   unoArmed: boolean;
   eliminated: boolean;
+  finishRank: number | null;
   immunityRounds: number;
   score: number;
 }
@@ -132,6 +133,7 @@ export function buildAllowedOrigins(): Set<string> {
     process.env.CORS_ORIGINS,
     process.env.FRONTEND_URL,
     process.env.APP_URL,
+    process.env.RENDER_EXTERNAL_URL,
   ];
 
   for (const list of rawLists) {
@@ -143,6 +145,16 @@ export function buildAllowedOrigins(): Set<string> {
   }
 
   return allowed;
+}
+
+function getRequestHost(req: http.IncomingMessage): string | undefined {
+  const forwarded = req.headers['x-forwarded-host'];
+  const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(',')[0].trim().toLowerCase();
+  }
+  const host = req.headers.host;
+  return typeof host === 'string' && host.trim() ? host.trim().toLowerCase() : undefined;
 }
 
 export function isOriginAllowed(
@@ -160,7 +172,7 @@ export function isOriginAllowed(
   if (hostHeader) {
     try {
       const originUrl = new URL(normalized);
-      if (originUrl.host === hostHeader) return true;
+      if (originUrl.host.toLowerCase() === hostHeader.toLowerCase()) return true;
     } catch {
       // ignore invalid URL
     }
@@ -207,9 +219,9 @@ export function attachMultiplayerServer(
       ? options.turnTimeoutMs
       : DEFAULT_TURN_TIMEOUT_MS;
 
-  const corsMiddleware = cors((req, callback) => {
+  const corsDelegate: cors.CorsOptionsDelegate<http.IncomingMessage> = (req, callback) => {
     const origin = req.headers.origin;
-    const host = req.headers.host;
+    const host = getRequestHost(req);
     if (isOriginAllowed(origin, allowedOrigins, host)) {
       callback(null, {
         origin: true,
@@ -218,29 +230,21 @@ export function attachMultiplayerServer(
         credentials: false,
       });
     } else {
-      callback(new Error(`Origin not allowed by CORS: ${origin ?? 'unknown'}`));
+      callback(null, { origin: false });
     }
-  });
+  };
+
+  const corsMiddleware = cors(corsDelegate);
 
   app.use(corsMiddleware);
   app.options('*', corsMiddleware);
   app.use(express.json());
 
   const io = new SocketIOServer(server, {
-    cors: {
-      origin: (origin, callback) => {
-        if (isOriginAllowed(origin, allowedOrigins)) {
-          callback(null, true);
-        } else {
-          callback(new Error(`Origin not allowed by CORS: ${origin ?? 'unknown'}`));
-        }
-      },
-      methods: ['GET', 'POST'],
-      credentials: false,
-    },
+    cors: corsDelegate as unknown as NonNullable<ConstructorParameters<typeof SocketIOServer>[1]>['cors'],
     allowRequest: (req, callback) => {
       const origin = req.headers.origin;
-      const host = req.headers.host;
+      const host = getRequestHost(req);
       callback(null, isOriginAllowed(origin, allowedOrigins, host));
     },
     transports: ['polling', 'websocket'],
@@ -292,6 +296,7 @@ export function attachMultiplayerServer(
       hand: dealt.hands[idx] ?? [],
       unoArmed: false,
       eliminated: false,
+      finishRank: null,
       immunityRounds: 0,
       score: 0,
     }));
@@ -344,16 +349,16 @@ export function attachMultiplayerServer(
   }
 
   function getAliveSeats(room: RoomState): ServerSeat[] {
-    return room.seats.filter((s) => !s.eliminated);
+    return room.seats.filter((s) => !s.eliminated && s.finishRank === null);
   }
 
   function advanceTurn(room: RoomState, steps = 1): number {
-    const flags = room.seats.map((s) => s.eliminated);
+    const flags = room.seats.map((s) => s.eliminated || s.finishRank !== null);
     return getNextAliveSeatIndex(flags, room.turnIndex, room.direction, steps);
   }
 
   function isSeatImmune(seat: ServerSeat | undefined): boolean {
-    return Boolean(seat && !seat.eliminated && seat.immunityRounds > 0);
+    return Boolean(seat && !seat.eliminated && seat.finishRank === null && seat.immunityRounds > 0);
   }
 
   function transitionRoomTurn(room: RoomState, nextIdx: number): void {
@@ -361,7 +366,7 @@ export function attachMultiplayerServer(
     room.turnIndex = nextIdx;
     if (nextIdx !== prevIdx) {
       const nextSeat = room.seats[nextIdx];
-      if (nextSeat && !nextSeat.eliminated && nextSeat.immunityRounds > 0) {
+      if (nextSeat && !nextSeat.eliminated && nextSeat.finishRank === null && nextSeat.immunityRounds > 0) {
         nextSeat.immunityRounds = Math.max(0, nextSeat.immunityRounds - 1);
       }
     }
@@ -375,7 +380,7 @@ export function attachMultiplayerServer(
       idx = (idx + room.direction + total) % total;
       if (idx === fromIndex) break;
       const seat = room.seats[idx];
-      if (seat && !seat.eliminated && isSeatImmune(seat)) {
+      if (seat && !seat.eliminated && seat.finishRank === null && isSeatImmune(seat)) {
         return idx;
       }
     }
@@ -404,6 +409,7 @@ export function attachMultiplayerServer(
         cardCount: s.hand.length,
         unoArmed: s.unoArmed,
         eliminated: s.eliminated,
+        finishRank: s.finishRank,
         immunityRounds: s.immunityRounds,
         score: s.score,
         kickVotes: voterSet ? voterSet.size : 0,
@@ -662,7 +668,8 @@ export function attachMultiplayerServer(
     room: RoomState,
     winnerSeat: ServerSeat,
     message: string,
-    extraEffectsForSeat?: (seatIdx: number) => EffectEvent[]
+    extraEffectsForSeat?: (seatIdx: number) => EffectEvent[],
+    skipScoreIncrement = false
   ): void {
     clearCpuTimer(room);
     clearTurnTimer(room);
@@ -670,11 +677,25 @@ export function attachMultiplayerServer(
     room.peekState = null;
     room.pendingDrawStack = 0;
     room.pendingDrawMin = 0;
-    room.winner = winnerSeat.index === 0 ? 'host' : 'guest';
-    room.winnerIndex = winnerSeat.index;
-    room.winnerName = winnerSeat.name;
+    const hadFirstPlace = room.seats.some((s) => s.finishRank === 1);
+    if (winnerSeat.finishRank === null) {
+      const finishedCount = room.seats.filter((s) => s.finishRank !== null).length;
+      winnerSeat.finishRank = finishedCount + 1;
+    }
+    // Assign remaining active non-eliminated seats sequential ranks at round end
+    const remainingUnranked = room.seats.filter((s) => !s.eliminated && s.finishRank === null);
+    let nextFinalRank = room.seats.filter((s) => s.finishRank !== null).length + 1;
+    for (const s of remainingUnranked) {
+      s.finishRank = nextFinalRank++;
+    }
+    const champion = room.seats.find((s) => s.finishRank === 1) ?? winnerSeat;
+    room.winner = champion.index === 0 ? 'host' : 'guest';
+    room.winnerIndex = champion.index;
+    room.winnerName = champion.name;
     room.turn = 'over';
-    winnerSeat.score += 1;
+    if (!skipScoreIncrement && !hadFirstPlace) {
+      champion.score += 1;
+    }
     room.message = message;
     broadcastRoom(room, (seatIdx) => {
       const extra = extraEffectsForSeat ? extraEffectsForSeat(seatIdx) : [];
@@ -683,18 +704,90 @@ export function attachMultiplayerServer(
         {
           kind: 'win',
           winnerRole:
-            winnerSeat.index === seatIdx
+            champion.index === seatIdx
               ? seatIdx === 0
                 ? 'host'
                 : 'guest'
               : seatIdx === 0
                 ? 'guest'
                 : 'host',
-          winnerIndex: winnerSeat.index,
-          winnerName: winnerSeat.name,
+          winnerIndex: champion.index,
+          winnerName: champion.name,
         },
       ];
     });
+  }
+
+  function handleSeatFinish(
+    room: RoomState,
+    finisher: ServerSeat,
+    message: string,
+    extraEffectsForSeat?: (seatIdx: number) => EffectEvent[]
+  ): void {
+    if (finisher.finishRank !== null) return;
+    const finishedCount = room.seats.filter((s) => s.finishRank !== null).length;
+    const rank = finishedCount + 1;
+    finisher.finishRank = rank;
+    finisher.unoArmed = false;
+    finisher.immunityRounds = 0;
+    if (rank === 1) {
+      finisher.score += 1;
+    }
+    if (
+      room.peekState &&
+      (room.peekState.viewerIndex === finisher.index ||
+        room.peekState.targetIndex === finisher.index)
+    ) {
+      room.peekState = null;
+    }
+    room.drawnUid = null;
+    room.pendingDrawStack = 0;
+    room.pendingDrawMin = 0;
+
+    const remaining = room.seats.filter((s) => !s.eliminated && s.finishRank === null);
+    if (remaining.length <= 1) {
+      if (remaining[0]) {
+        remaining[0].finishRank = rank + 1;
+      }
+      const champion = room.seats.find((s) => s.finishRank === 1) ?? finisher;
+      const finalMsg =
+        remaining.length === 1
+          ? `${champion.name} takes #1! ${remaining[0].name} finishes #${rank + 1}.`
+          : message;
+      finishRoundWithWinner(
+        room,
+        champion,
+        finalMsg,
+        (seatIdx) => [
+          ...(extraEffectsForSeat ? extraEffectsForSeat(seatIdx) : []),
+          {
+            kind: 'seat_finish',
+            whoName: finisher.name,
+            rank,
+            isSelf: finisher.index === seatIdx,
+            seatIndex: finisher.index,
+          },
+        ],
+        true
+      );
+      return;
+    }
+
+    const nextIdx = advanceTurn(room, 1);
+    transitionRoomTurn(room, nextIdx);
+    const nextSeat = room.seats[nextIdx];
+    room.message = `👑 #${rank} ${finisher.name} finished! Playing on for #${rank + 1} — ${nextSeat.name}'s turn.`;
+    scheduleCpuIfNeeded(room);
+    broadcastRoom(room, (seatIdx) => [
+      ...(extraEffectsForSeat ? extraEffectsForSeat(seatIdx) : []),
+      {
+        kind: 'seat_finish',
+        whoName: finisher.name,
+        rank,
+        isSelf: finisher.index === seatIdx,
+        seatIndex: finisher.index,
+      },
+    ]);
   }
 
   function redealKnockedOutSeat(
@@ -724,17 +817,46 @@ export function attachMultiplayerServer(
   function handleMercyKnockout(
     room: RoomState,
     loserSeat: ServerSeat,
-    baseEffects: EffectEvent[]
+    baseEffects: EffectEvent[],
+    extraPerSeatEffects?: (seatIdx: number) => EffectEvent[]
   ): boolean {
     const limit = getHandLimit(room.difficulty);
     if (!limit || loserSeat.hand.length < limit) {
       return false;
+    }
+    if (
+      room.peekState &&
+      (room.peekState.viewerIndex === loserSeat.index ||
+        room.peekState.targetIndex === loserSeat.index)
+    ) {
+      room.peekState = null;
     }
     loserSeat.eliminated = true;
     loserSeat.immunityRounds = 0;
     recycleHandToDeck(room, loserSeat.hand);
     const alive = getAliveSeats(room);
     if (alive.length <= 1) {
+      const hasFirstPlace = room.seats.some((s) => s.finishRank === 1);
+      if (hasFirstPlace) {
+        const champion = room.seats.find((s) => s.finishRank === 1) ?? loserSeat;
+        finishRoundWithWinner(
+          room,
+          champion,
+          `KNOCKOUT! ${loserSeat.name} hit ${limit}+ cards — ${champion.name} takes #1!`,
+          (seatIdx) => [
+            ...baseEffects,
+            ...(extraPerSeatEffects ? extraPerSeatEffects(seatIdx) : []),
+            {
+              kind: 'mercy_ko',
+              loserName: loserSeat.name,
+              isSelfLoser: loserSeat.index === seatIdx,
+              seatIndex: loserSeat.index,
+            },
+          ],
+          true
+        );
+        return true;
+      }
       const survivor =
         alive[0] ?? room.seats.find((s) => s.index !== loserSeat.index) ?? room.seats[0];
       survivor.score += 1;
@@ -750,6 +872,7 @@ export function attachMultiplayerServer(
       scheduleCpuIfNeeded(room);
       broadcastRoom(room, (seatIdx) => [
         ...effs,
+        ...(extraPerSeatEffects ? extraPerSeatEffects(seatIdx) : []),
         {
           kind: 'mercy_ko',
           loserName: loserSeat.name,
@@ -767,6 +890,7 @@ export function attachMultiplayerServer(
     scheduleCpuIfNeeded(room);
     broadcastRoom(room, (seatIdx) => [
       ...baseEffects,
+      ...(extraPerSeatEffects ? extraPerSeatEffects(seatIdx) : []),
       {
         kind: 'mercy_ko',
         loserName: loserSeat.name,
@@ -822,10 +946,10 @@ export function attachMultiplayerServer(
       });
 
       if (targetSeat.hand.length === 0) {
-        finishRoundWithWinner(
+        handleSeatFinish(
           room,
           targetSeat,
-          `${targetSeat.name} gave away their last card to Rizzler Arvin and wins!`,
+          `${targetSeat.name} gave away their last card to Rizzler Arvin!`,
           () => effects
         );
         return;
@@ -846,7 +970,9 @@ export function attachMultiplayerServer(
     }
 
     const nextIdx =
-      room.seats[pending.nextTurnIndex] && !room.seats[pending.nextTurnIndex].eliminated
+      room.seats[pending.nextTurnIndex] &&
+      !room.seats[pending.nextTurnIndex].eliminated &&
+      room.seats[pending.nextTurnIndex].finishRank === null
         ? pending.nextTurnIndex
         : advanceTurn(room, 1);
     transitionRoomTurn(room, nextIdx);
@@ -898,7 +1024,7 @@ export function attachMultiplayerServer(
     });
 
     if (activeSeat.hand.length === 0) {
-      finishRoundWithWinner(room, activeSeat, `${activeSeat.name} wins the round!`, () => sharedEffects);
+      handleSeatFinish(room, activeSeat, `${activeSeat.name} finished #1!`, () => sharedEffects);
       return;
     }
 
@@ -998,7 +1124,7 @@ export function attachMultiplayerServer(
               targetIndex: targetSeat.index,
             });
             if (targetSeat.hand.length === 0) {
-              finishRoundWithWinner(
+              handleSeatFinish(
                 room,
                 targetSeat,
                 `${targetSeat.name} accepted Rizzler Arvin 👍 and gave away its last card!`,
@@ -1118,6 +1244,13 @@ export function attachMultiplayerServer(
               ? vulnerableOpponents[Math.floor(Math.random() * vulnerableOpponents.length)]
               : null;
           if (targetSeat) {
+            if (
+              room.peekState &&
+              (room.peekState.viewerIndex === targetSeat.index ||
+                room.peekState.targetIndex === targetSeat.index)
+            ) {
+              room.peekState = null;
+            }
             targetSeat.eliminated = true;
             targetSeat.immunityRounds = 0;
             recycleHandToDeck(room, targetSeat.hand);
@@ -1194,14 +1327,7 @@ export function attachMultiplayerServer(
             if (rep.card) sharedEffects.push({ kind: 'seat_draw', seatIndex: victimSeat.index, count: 1 });
           }
 
-          if (handleMercyKnockout(room, activeSeat, perSeatEffects(activeSeat.index))) return;
-
-          transitionRoomTurn(room, advanceTurn(room, 1));
-          const nextSeat = room.seats[room.turnIndex];
-          room.message = `TOOTHPICK ALIF! ${activeSeat.name} stole a power card from ${victimSeat.name}! ${nextSeat.name}'s turn.`;
-          scheduleCpuIfNeeded(room);
-          broadcastRoom(room, (seatIdx) => [
-            ...perSeatEffects(seatIdx),
+          const stealEffectForSeat = (seatIdx: number): EffectEvent[] => [
             {
               kind: 'steal_power',
               thiefName: activeSeat.name,
@@ -1213,6 +1339,26 @@ export function attachMultiplayerServer(
               thiefIndex: activeSeat.index,
               victimIndex: victimSeat.index,
             },
+          ];
+
+          if (
+            handleMercyKnockout(
+              room,
+              activeSeat,
+              perSeatEffects(activeSeat.index),
+              stealEffectForSeat
+            )
+          ) {
+            return;
+          }
+
+          transitionRoomTurn(room, advanceTurn(room, 1));
+          const nextSeat = room.seats[room.turnIndex];
+          room.message = `TOOTHPICK ALIF! ${activeSeat.name} stole a power card from ${victimSeat.name}! ${nextSeat.name}'s turn.`;
+          scheduleCpuIfNeeded(room);
+          broadcastRoom(room, (seatIdx) => [
+            ...perSeatEffects(seatIdx),
+            ...stealEffectForSeat(seatIdx),
           ]);
           return;
         }
@@ -1280,7 +1426,10 @@ export function attachMultiplayerServer(
         transitionRoomTurn(room, victimIndex);
         room.message = `${victimSeat.name} is IMMUNE (Big P) — Color Roulette blocked! ${victimSeat.name}'s turn.`;
       } else {
-        const rRes = drawColorRoulette(room.deck, room.discard, victimSeat.hand, chosenColor);
+        const rRes = drawColorRoulette(room.deck, room.discard, victimSeat.hand, chosenColor, 12, {
+          surjoUsed: room.goonerSurjoUsed,
+          surjoDrawChance: room.difficulty === 'bomboclatt' ? 0.03 : 0,
+        });
         if (rRes.reshuffled) sharedEffects.push({ kind: 'reshuffle' });
         sharedEffects.push({
           kind: 'roulette',
@@ -1426,7 +1575,7 @@ export function attachMultiplayerServer(
 
       if (handleMercyKnockout(room, cpuSeat, effs)) return;
 
-      if (card && canPlayCard(card, top, room.currentColor)) {
+      if (card && canPlayCard(card, top, room.currentColor, 0, room.difficulty)) {
         if (cpuSeat.hand.length === 2 && shouldCpuCallUno(room.difficulty)) {
           cpuSeat.unoArmed = true;
         }
@@ -1510,6 +1659,7 @@ export function attachMultiplayerServer(
       s.hand = dealt.hands[idx] ?? [];
       s.unoArmed = false;
       s.eliminated = false;
+      s.finishRank = null;
       s.immunityRounds = 0;
     });
 
@@ -1645,7 +1795,7 @@ export function attachMultiplayerServer(
     targetSeat.eliminated = true;
 
     const remainingActive = room.seats.filter(
-      (s) => !s.eliminated && (s.clientId !== null || s.isCpu)
+      (s) => !s.eliminated && s.finishRank === null && (s.clientId !== null || s.isCpu)
     );
 
     if (remainingActive.length <= 1) {
@@ -1671,10 +1821,19 @@ export function attachMultiplayerServer(
       clearPendingRizz(room);
     }
 
+    if (
+      room.peekState &&
+      (room.peekState.viewerIndex === targetSeat.index ||
+        room.peekState.targetIndex === targetSeat.index)
+    ) {
+      room.peekState = null;
+    }
+
     if (room.turnIndex === targetSeat.index) {
       room.drawnUid = null;
-      room.turnIndex = advanceTurn(room, 1);
-      room.turn = room.turnIndex === 0 ? 'host' : 'guest';
+      room.pendingDrawStack = 0;
+      room.pendingDrawMin = 0;
+      transitionRoomTurn(room, advanceTurn(room, 1));
     }
     const nextSeat = room.seats[room.turnIndex];
     room.message = `${kickedName} was removed (${reason === 'vote' ? 'majority vote' : 'host'}). ${
@@ -1890,10 +2049,12 @@ export function attachMultiplayerServer(
         targetSeat.socketId = socket.id;
         targetSeat.hasConnectedOnce = true;
         targetSeat.isCpu = false;
-        targetSeat.name = sanitizeName(
-          payload.name,
-          targetSeat.index === 0 ? 'Host' : `Player ${targetSeat.index + 1}`
-        );
+        if (!isReconnect || isFirstSeatJoin || !targetSeat.name) {
+          targetSeat.name = sanitizeName(
+            payload.name,
+            targetSeat.index === 0 ? 'Host' : `Player ${targetSeat.index + 1}`
+          );
+        }
       } else {
         const openSeat = room.seats.find((s) => s.clientId === null && !s.isCpu) ?? null;
         if (!openSeat) {
@@ -1983,10 +2144,20 @@ export function attachMultiplayerServer(
     socket.on(
       'create_room',
       (
-        data: { hostName?: unknown; difficulty?: unknown; playerCount?: unknown },
+        data: {
+          hostName?: unknown;
+          difficulty?: unknown;
+          playerCount?: unknown;
+          hostClientId?: unknown;
+        },
         ack?: (res: { ok: boolean; roomId?: string; token?: string; playerCount?: number }) => void
       ) => {
-        const room = createRoom(data?.hostName, data?.difficulty, data?.playerCount);
+        const room = createRoom(
+          data?.hostName,
+          data?.difficulty,
+          data?.playerCount,
+          data?.hostClientId
+        );
         ack?.({
           ok: true,
           roomId: room.roomId,
@@ -2243,9 +2414,16 @@ export function attachMultiplayerServer(
     socket.on('restart', (payload?: RestartPayload) => {
       const ctx = getBoundContext();
       if (!ctx) return;
-      const nextDiff = isDifficultyLevel(payload?.difficulty) ? payload.difficulty : undefined;
-      const keepWaiting = ctx.room.turn === 'waiting';
-      startFreshRound(ctx.room, nextDiff, false, keepWaiting);
+      const { room, activeSeat } = ctx;
+      const isHost = activeSeat.index === room.hostIndex;
+      if (room.turn !== 'over' && !isHost) {
+        sendError(socket, 'Only the host can restart an active match.');
+        return;
+      }
+      const nextDiff =
+        isHost && isDifficultyLevel(payload?.difficulty) ? payload.difficulty : undefined;
+      const keepWaiting = room.turn === 'waiting';
+      startFreshRound(room, nextDiff, false, keepWaiting);
     });
 
     socket.on('rizz_response', (payload: RizzResponsePayload) => {
@@ -2356,7 +2534,7 @@ export function attachMultiplayerServer(
 
       const top = room.discard[room.discard.length - 1];
       room.drawnUid = card.uid;
-      room.message = canPlayCard(card, top, room.currentColor)
+      room.message = canPlayCard(card, top, room.currentColor, 0, room.difficulty)
         ? `${activeSeat.name} drew a playable card — play it or pass.`
         : `${activeSeat.name} drew a card with no match — pass turn.`;
       scheduleCpuIfNeeded(room);

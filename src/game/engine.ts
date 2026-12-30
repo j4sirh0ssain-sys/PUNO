@@ -329,6 +329,13 @@ export function drawOneFromDeck(
         card = deck.splice(deck.length - 2, 1)[0] ?? null;
       }
     }
+  } else if (!surjoUsed && options?.surjoDrawChance === 0) {
+    if (deck.length > 1 && deck[deck.length - 1]?.value === 'Gooner Surjo') {
+      card = deck.splice(deck.length - 2, 1)[0] ?? null;
+    } else if (deck.length === 1 && deck[0]?.value === 'Gooner Surjo') {
+      deck.pop();
+      return { card: null, reshuffled };
+    }
   }
 
   if (!card) {
@@ -346,12 +353,13 @@ export function drawColorRoulette(
   discard: Card[],
   targetHand: Card[],
   targetColor: SuitColor,
-  maxDraw = 12
+  maxDraw = 12,
+  options?: DrawDeckOptions
 ): { drawnCount: number; reshuffled: boolean } {
   let drawnCount = 0;
   let reshuffled = false;
   while (drawnCount < maxDraw) {
-    const res = drawOneFromDeck(deck, discard, targetHand);
+    const res = drawOneFromDeck(deck, discard, targetHand, options);
     if (res.reshuffled) reshuffled = true;
     if (!res.card) break;
     drawnCount++;

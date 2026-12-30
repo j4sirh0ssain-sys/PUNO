@@ -65,6 +65,7 @@ export interface SeatInfo {
   cardCount: number;
   unoArmed: boolean;
   eliminated: boolean;
+  finishRank?: number | null;
   immunityRounds?: number;
   score: number;
   kickVotes?: number;
@@ -185,6 +186,14 @@ export type EffectEvent =
       whoName: string;
       cardValue: string;
       seatIndex?: number;
+    }
+  | {
+      kind: 'seat_finish';
+      whoName: string;
+      rank: number;
+      isSelf: boolean;
+      seatIndex: number;
+      milestone?: 1 | 5 | 10;
     }
   | {
       kind: 'win';

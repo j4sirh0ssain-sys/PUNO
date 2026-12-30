@@ -1115,6 +1115,29 @@ export class PunoCanvasEngine {
       return;
     }
 
+    if (eff.kind === 'seat_finish') {
+      const rankColor =
+        eff.rank === 1 ? '#fde047' : eff.rank === 2 ? '#e2e8f0' : eff.rank === 3 ? '#fdba74' : '#cbd5e1';
+      this.addBanner(
+        eff.isSelf ? `YOU FINISHED #${eff.rank}!` : `#${eff.rank} ${eff.whoName.toUpperCase()}!`,
+        rankColor,
+        eff.rank === 1 ? 0.92 : 0.72,
+        eff.rank === 1 ? 1.8 : 1.35,
+        -76,
+        0.03
+      );
+      if (!this.reducedMotion && eff.rank === 1) {
+        this.tableFlash = 0.28;
+        this.tableFlashColor = '#fde047';
+      }
+      if (typeof eff.seatIndex === 'number') {
+        const [sx, sy] = this.getSeatPos(eff.seatIndex);
+        this.spawnBurst(sx, sy, rankColor, eff.rank === 1 ? 30 : 18, eff.rank === 1 ? 260 : 190);
+        this.spawnRing(sx, sy, rankColor, 18, eff.rank === 1 ? 170 : 120, 0.75, 4);
+      }
+      return;
+    }
+
     if (eff.kind === 'win') {
       const m = eff.milestone ?? null;
       this.winMilestone = m;
@@ -2013,10 +2036,13 @@ export class PunoCanvasEngine {
     const [px] = this.pilePos();
 
     slots.forEach(({ seat, seatX, seatY, plateY, miniScale, nOpp }, k) => {
-      const isTurn = view.turnIndex === seat.index && view.turn !== 'over';
+      const finishRank =
+        typeof seat.finishRank === 'number' && seat.finishRank > 0 ? seat.finishRank : null;
+      const isOut = seat.eliminated || finishRank !== null;
+      const isTurn = view.turnIndex === seat.index && view.turn !== 'over' && !isOut;
       const bob = isTurn && !this.reducedMotion ? Math.sin(this.t * 4.2 + k) * 2.5 : 0;
 
-      if (isTurn && !seat.eliminated && !this.reducedMotion) {
+      if (isTurn && !isOut && !this.reducedMotion) {
         const pulse = 0.5 + 0.5 * Math.sin(this.t * 5.2);
         ctx.save();
         ctx.strokeStyle = this.theme.accent;
@@ -2028,7 +2054,7 @@ export class PunoCanvasEngine {
         ctx.restore();
       }
 
-      if (!seat.eliminated) {
+      if (!isOut) {
         const shownCards = Math.min(seat.cardCount, nOpp >= 7 ? 3 : 4);
         const step = (compact ? 7 : 10) * (miniScale / 0.36);
         for (let c = 0; c < shownCards; c++) {
@@ -2053,27 +2079,97 @@ export class PunoCanvasEngine {
         }
       }
 
+      // Draw crown + rank badge centered where cards sit when player has finished
+      if (finishRank !== null) {
+        const crownY = seatY + 2;
+        const cw = compact ? 38 : 46;
+        const ch = compact ? 28 : 34;
+        const crownFill =
+          finishRank === 1
+            ? '#facc15'
+            : finishRank === 2
+              ? '#e2e8f0'
+              : finishRank === 3
+                ? '#fb923c'
+                : '#cbd5e1';
+        const crownStroke =
+          finishRank === 1
+            ? '#92400e'
+            : finishRank === 2
+              ? '#475569'
+              : finishRank === 3
+                ? '#7c2d12'
+                : '#334155';
+        const crownText =
+          finishRank === 1 ? '#451a03' : finishRank === 2 ? '#0f172a' : finishRank === 3 ? '#431407' : '#0f172a';
+
+        ctx.save();
+        if (finishRank === 1 && !this.reducedMotion) {
+          ctx.shadowColor = 'rgba(250, 204, 21, 0.72)';
+          ctx.shadowBlur = 14 + 4 * Math.sin(this.t * 3.5);
+        }
+        ctx.fillStyle = crownFill;
+        ctx.strokeStyle = crownStroke;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(seatX - cw * 0.44, crownY + ch * 0.36);
+        ctx.lineTo(seatX - cw * 0.5, crownY - ch * 0.22);
+        ctx.lineTo(seatX - cw * 0.2, crownY + ch * 0.02);
+        ctx.lineTo(seatX, crownY - ch * 0.42);
+        ctx.lineTo(seatX + cw * 0.2, crownY + ch * 0.02);
+        ctx.lineTo(seatX + cw * 0.5, crownY - ch * 0.22);
+        ctx.lineTo(seatX + cw * 0.44, crownY + ch * 0.36);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = crownText;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `900 ${compact ? 12 : 14}px "Outfit", "Plus Jakarta Sans", sans-serif`;
+        ctx.fillText(String(finishRank), seatX, crownY + ch * 0.14);
+        ctx.restore();
+      }
+
       // Seat nameplate below mini hand
       const plateW = compact ? (nOpp >= 6 ? 68 : 84) : nOpp >= 7 ? 94 : 112;
       const plateH = compact ? 20 : 22;
-      const immunityRounds = !seat.eliminated ? (seat.immunityRounds ?? 0) : 0;
+      const immunityRounds = !isOut ? (seat.immunityRounds ?? 0) : 0;
+      const rankBorder =
+        finishRank === 1
+          ? '#fde047'
+          : finishRank === 2
+            ? '#cbd5e1'
+            : finishRank === 3
+              ? '#fdba74'
+              : '#94a3b8';
 
       ctx.save();
-      ctx.fillStyle = isTurn
-        ? mixHex(this.theme.surface, this.theme.accent, 0.24)
-        : immunityRounds > 0
-          ? 'rgba(56, 24, 42, 0.88)'
-          : 'rgba(9, 15, 22, 0.84)';
-      ctx.strokeStyle = seat.eliminated
-        ? '#64748b'
-        : immunityRounds > 0
-          ? '#fde047'
-          : isTurn
-            ? this.theme.accent
-            : seat.cardCount === 1
-              ? '#f43f5e'
-              : this.theme.surfaceBorder;
-      ctx.lineWidth = isTurn || immunityRounds > 0 ? 1.8 : 1.1;
+      ctx.fillStyle =
+        finishRank === 1
+          ? 'rgba(84, 58, 12, 0.9)'
+          : finishRank !== null
+            ? 'rgba(20, 29, 44, 0.9)'
+            : isTurn
+              ? mixHex(this.theme.surface, this.theme.accent, 0.24)
+              : immunityRounds > 0
+                ? 'rgba(56, 24, 42, 0.88)'
+                : 'rgba(9, 15, 22, 0.84)';
+      ctx.strokeStyle =
+        finishRank !== null
+          ? rankBorder
+          : seat.eliminated
+            ? '#64748b'
+            : immunityRounds > 0
+              ? '#fde047'
+              : isTurn
+                ? this.theme.accent
+                : seat.cardCount === 1
+                  ? '#f43f5e'
+                  : this.theme.surfaceBorder;
+      ctx.lineWidth = finishRank !== null || isTurn || immunityRounds > 0 ? 1.8 : 1.1;
       this.roundRectPath(ctx, seatX - plateW / 2, plateY - plateH / 2, plateW, plateH, 8);
       ctx.fill();
       ctx.stroke();
@@ -2083,13 +2179,16 @@ export class PunoCanvasEngine {
       const fontPx = compact ? (nOpp >= 6 ? 9 : 10) : 11;
       ctx.font = `700 ${fontPx}px "Plus Jakarta Sans", sans-serif`;
 
-      const statusText = seat.eliminated
-        ? 'KO'
-        : !seat.connected
-          ? 'WAIT'
-          : seat.cardCount === 1
-            ? 'UNO!'
-            : String(seat.cardCount);
+      const statusText =
+        finishRank !== null
+          ? `#${finishRank}`
+          : seat.eliminated
+            ? 'KO'
+            : !seat.connected
+              ? 'WAIT'
+              : seat.cardCount === 1
+                ? 'UNO!'
+                : String(seat.cardCount);
       const maxChars = compact && nOpp >= 6 ? 5 : 8;
       const shortName =
         seat.name.length > maxChars ? `${seat.name.slice(0, maxChars - 1)}…` : seat.name;
@@ -2098,15 +2197,24 @@ export class PunoCanvasEngine {
           ? `${shortName} · ${statusText} · 🛡${immunityRounds}`
           : `${shortName} · ${statusText}`;
 
-      ctx.fillStyle = seat.eliminated
-        ? '#94a3b8'
-        : immunityRounds > 0
-          ? '#fde68a'
-          : seat.cardCount === 1
-            ? '#fda4af'
-            : isTurn
-              ? this.theme.accent
-              : '#eef4f2';
+      ctx.fillStyle =
+        finishRank === 1
+          ? '#fef08a'
+          : finishRank === 2
+            ? '#e2e8f0'
+            : finishRank === 3
+              ? '#fed7aa'
+              : finishRank !== null
+                ? '#cbd5e1'
+                : seat.eliminated
+                  ? '#94a3b8'
+                  : immunityRounds > 0
+                    ? '#fde68a'
+                    : seat.cardCount === 1
+                      ? '#fda4af'
+                      : isTurn
+                        ? this.theme.accent
+                        : '#eef4f2';
       ctx.fillText(label, seatX, plateY + 0.5, plateW - 10);
       ctx.restore();
     });

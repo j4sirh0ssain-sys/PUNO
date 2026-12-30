@@ -83,6 +83,7 @@ interface SoloSeat {
   hand: Card[];
   unoArmed: boolean;
   eliminated: boolean;
+  finishRank: number | null;
   immunityRounds: number;
   score: number;
 }
@@ -119,27 +120,102 @@ interface SoloInternalState {
 }
 
 let memoryFallbackClientId: string | null = null;
+const TAB_CLIENT_ID_KEY = 'puno-tab-client-id';
+const TAB_ID_CHANNEL_NAME = 'puno-tab-client-guard';
+const tabInstanceNonce = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+let tabClientGuardChannel: BroadcastChannel | null = null;
+let tabClientIdVerified = false;
+
+function generateUuidLike(): string {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function getOrCreateClientId(_scopeKey?: string): string {
-  const storageKey = 'puno-tab-client-id';
   try {
-    const existing = sessionStorage.getItem(storageKey);
+    const existing = sessionStorage.getItem(TAB_CLIENT_ID_KEY);
     if (existing) return existing;
-    const generated =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    sessionStorage.setItem(storageKey, generated);
+    const generated = generateUuidLike();
+    sessionStorage.setItem(TAB_CLIENT_ID_KEY, generated);
     return generated;
   } catch {
     if (!memoryFallbackClientId) {
-      memoryFallbackClientId =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      memoryFallbackClientId = generateUuidLike();
     }
     return memoryFallbackClientId;
   }
+}
+
+function ensureTabGuardListener(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (!tabClientGuardChannel) {
+    tabClientGuardChannel = new BroadcastChannel(TAB_ID_CHANNEL_NAME);
+    tabClientGuardChannel.addEventListener('message', (event: MessageEvent) => {
+      const msg = event.data as { type?: string; clientId?: string; nonce?: string } | null;
+      if (!msg || msg.nonce === tabInstanceNonce) return;
+      if (msg.type === 'probe' && msg.clientId) {
+        try {
+          const current = sessionStorage.getItem(TAB_CLIENT_ID_KEY);
+          if (current && current === msg.clientId) {
+            tabClientGuardChannel?.postMessage({
+              type: 'claimed',
+              clientId: current,
+              nonce: tabInstanceNonce,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }
+  return tabClientGuardChannel;
+}
+
+function verifyUniqueTabClientId(scopeKey?: string): Promise<string> {
+  const initialId = getOrCreateClientId(scopeKey);
+  if (tabClientIdVerified) {
+    ensureTabGuardListener();
+    return Promise.resolve(initialId);
+  }
+  const channel = ensureTabGuardListener();
+  if (!channel) {
+    tabClientIdVerified = true;
+    return Promise.resolve(initialId);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (id: string) => {
+      if (settled) return;
+      settled = true;
+      tabClientIdVerified = true;
+      channel.removeEventListener('message', onReply);
+      window.clearTimeout(timer);
+      resolve(id);
+    };
+    const onReply = (event: MessageEvent) => {
+      const msg = event.data as { type?: string; clientId?: string; nonce?: string } | null;
+      if (!msg || msg.nonce === tabInstanceNonce) return;
+      if (msg.type === 'claimed' && msg.clientId === initialId) {
+        const freshId = generateUuidLike();
+        try {
+          sessionStorage.setItem(TAB_CLIENT_ID_KEY, freshId);
+          sessionStorage.removeItem(ACTIVE_SESSION_KEY);
+        } catch {
+          memoryFallbackClientId = freshId;
+        }
+        finish(freshId);
+      }
+    };
+    const timer = window.setTimeout(() => finish(initialId), 45);
+    channel.addEventListener('message', onReply);
+    channel.postMessage({
+      type: 'probe',
+      clientId: initialId,
+      nonce: tabInstanceNonce,
+    });
+  });
 }
 
 const ACTIVE_SESSION_KEY = 'puno-active-multiplayer-session';
@@ -525,6 +601,8 @@ export default function App() {
   const [hudTop, setHudTop] = useState<number | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const joinTimeoutRef = useRef<number | null>(null);
+  const connectSeqRef = useRef(0);
+  const hasAttemptedResumeRef = useRef(false);
   const activeJoinNameRef = useRef<string>(playerName);
   const modeRef = useRef<GameMode>(mode);
   const roomIdRef = useRef<string | null>(roomId);
@@ -645,6 +723,12 @@ export default function App() {
         soundFx.playPenalty();
       } else if (eff.kind === 'roulette' || eff.kind === 'dump') {
         soundFx.playMegaPower();
+      } else if (eff.kind === 'seat_finish') {
+        if (eff.rank === 1) {
+          soundFx.playWin(eff.milestone, themeIdRef.current);
+        } else {
+          soundFx.playUno();
+        }
       } else if (eff.kind === 'win') {
         soundFx.playWin(eff.milestone, themeIdRef.current);
       }
@@ -673,6 +757,7 @@ export default function App() {
         cardCount: seat.hand.length,
         unoArmed: seat.unoArmed,
         eliminated: seat.eliminated,
+        finishRank: seat.finishRank,
         immunityRounds: seat.immunityRounds,
         score: seat.score,
       }));
@@ -776,6 +861,7 @@ export default function App() {
         hand: dealt.hands[idx] ?? [],
         unoArmed: false,
         eliminated: false,
+        finishRank: null,
         immunityRounds: 0,
         score:
           preserveScore && prev && prev.playerCount === effectiveCount && prev.seats[idx]
@@ -860,21 +946,21 @@ export default function App() {
 
   const advanceSoloIndex = (s: SoloInternalState, steps = 1): number =>
     getNextAliveSeatIndex(
-      s.seats.map((seat) => seat.eliminated),
+      s.seats.map((seat) => seat.eliminated || seat.finishRank !== null),
       s.turnIndex,
       s.direction,
       steps
     );
 
   const isSoloSeatImmune = (seat: SoloSeat | undefined): boolean =>
-    Boolean(seat && !seat.eliminated && seat.immunityRounds > 0);
+    Boolean(seat && !seat.eliminated && seat.finishRank === null && seat.immunityRounds > 0);
 
   const transitionSoloTurn = (st: SoloInternalState, nextIdx: number): void => {
     const prevIdx = st.turnIndex;
     st.turnIndex = nextIdx;
     if (nextIdx !== prevIdx) {
       const nextSeat = st.seats[nextIdx];
-      if (nextSeat && !nextSeat.eliminated && nextSeat.immunityRounds > 0) {
+      if (nextSeat && !nextSeat.eliminated && nextSeat.finishRank === null && nextSeat.immunityRounds > 0) {
         nextSeat.immunityRounds = Math.max(0, nextSeat.immunityRounds - 1);
       }
     }
@@ -891,7 +977,7 @@ export default function App() {
       idx = (idx + s.direction + total) % total;
       if (idx === fromIndex) break;
       const seat = s.seats[idx];
-      if (seat && !seat.eliminated && isSoloSeatImmune(seat)) {
+      if (seat && !seat.eliminated && seat.finishRank === null && isSoloSeatImmune(seat)) {
         return idx;
       }
     }
@@ -926,6 +1012,17 @@ export default function App() {
     winMessage: string,
     baseEffects: EffectEvent[]
   ) => {
+    const hadFirstPlace = s.seats.some((seat) => seat.finishRank === 1);
+    if (winnerSeat.finishRank === null) {
+      const finishedCount = s.seats.filter((seat) => seat.finishRank !== null).length;
+      winnerSeat.finishRank = finishedCount + 1;
+    }
+    const remainingUnranked = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null);
+    let nextFinalRank = s.seats.filter((seat) => seat.finishRank !== null).length + 1;
+    for (const seat of remainingUnranked) {
+      seat.finishRank = nextFinalRank++;
+    }
+    const champion = s.seats.find((seat) => seat.finishRank === 1) ?? winnerSeat;
     s.pendingDrawStack = 0;
     s.pendingDrawMin = 0;
     s.pendingRizz = null;
@@ -936,20 +1033,22 @@ export default function App() {
     scheduleSolo(900, () => {
       const st = soloRef.current;
       if (!st || st.roundId !== expectedRound) return;
-      winnerSeat.score += 1;
-      st.winner = winnerSeat.index === 0 ? 'host' : 'guest';
-      st.winnerIndex = winnerSeat.index;
-      st.winnerName = winnerSeat.name;
+      if (!hadFirstPlace) {
+        champion.score += 1;
+      }
+      st.winner = champion.index === 0 ? 'host' : 'guest';
+      st.winnerIndex = champion.index;
+      st.winnerName = champion.name;
       st.turn = 'over';
       st.message = winMessage;
-      if (winnerSeat.index === 0) {
+      if (champion.index === 0) {
         const milestone = recordSelfWin(`solo-${expectedRound}`);
         syncSoloToView([
           {
             kind: 'win',
             winnerRole: 'host',
             winnerIndex: 0,
-            winnerName: winnerSeat.name,
+            winnerName: champion.name,
             milestone,
           },
         ]);
@@ -959,10 +1058,109 @@ export default function App() {
           {
             kind: 'win',
             winnerRole: 'guest',
-            winnerIndex: winnerSeat.index,
-            winnerName: winnerSeat.name,
+            winnerIndex: champion.index,
+            winnerName: champion.name,
           },
         ]);
+      }
+    });
+  };
+
+  const handleSoloSeatFinish = (
+    s: SoloInternalState,
+    finisher: SoloSeat,
+    expectedRound: number,
+    busyMessage: string,
+    winMessage: string,
+    baseEffects: EffectEvent[]
+  ): void => {
+    if (finisher.finishRank !== null) return;
+    const finishedCount = s.seats.filter((seat) => seat.finishRank !== null).length;
+    const rank = finishedCount + 1;
+    finisher.finishRank = rank;
+    finisher.unoArmed = false;
+    finisher.immunityRounds = 0;
+    if (rank === 1) {
+      finisher.score += 1;
+    }
+    s.drawnUid = null;
+    s.pendingDrawStack = 0;
+    s.pendingDrawMin = 0;
+    s.peekTarget = null;
+
+    const milestone =
+      rank === 1 && finisher.index === 0 ? recordSelfWin(`solo-${expectedRound}`) : undefined;
+    const finishEvent: EffectEvent = {
+      kind: 'seat_finish',
+      whoName: finisher.name,
+      rank,
+      isSelf: finisher.index === 0,
+      seatIndex: finisher.index,
+      milestone,
+    };
+
+    const remaining = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null);
+    if (remaining.length <= 1) {
+      if (remaining[0]) {
+        remaining[0].finishRank = rank + 1;
+      }
+      const champion = s.seats.find((seat) => seat.finishRank === 1) ?? finisher;
+      const finalMsg =
+        remaining.length === 1
+          ? `${champion.name} takes #1! ${remaining[0].name} finishes #${rank + 1}.`
+          : winMessage;
+      s.pendingRizz = null;
+      s.turn = 'busy';
+      s.message = busyMessage;
+      syncSoloToView([...baseEffects, finishEvent]);
+      scheduleSolo(900, () => {
+        const st = soloRef.current;
+        if (!st || st.roundId !== expectedRound) return;
+        st.winner = champion.index === 0 ? 'host' : 'guest';
+        st.winnerIndex = champion.index;
+        st.winnerName = champion.name;
+        st.turn = 'over';
+        st.message = finalMsg;
+        if (champion.index === 0) {
+          const m = recordSelfWin(`solo-${expectedRound}`);
+          syncSoloToView([
+            {
+              kind: 'win',
+              winnerRole: 'host',
+              winnerIndex: 0,
+              winnerName: champion.name,
+              milestone: m,
+            },
+          ]);
+        } else {
+          setWinMilestone(null);
+          syncSoloToView([
+            {
+              kind: 'win',
+              winnerRole: 'guest',
+              winnerIndex: champion.index,
+              winnerName: champion.name,
+            },
+          ]);
+        }
+      });
+      return;
+    }
+
+    const nextIdx = advanceSoloIndex(s, 1);
+    const nextSeat = s.seats[nextIdx];
+    s.turn = 'busy';
+    s.message = `👑 #${rank} ${finisher.name} finished! Playing on for #${rank + 1} — ${nextSeat.name}'s turn.`;
+    syncSoloToView([...baseEffects, finishEvent]);
+    scheduleSolo(1150, () => {
+      const st = soloRef.current;
+      if (!st || st.roundId !== expectedRound || st.winner) return;
+      transitionSoloTurn(st, nextIdx);
+      const ns = st.seats[nextIdx];
+      st.message = `${ns.name}'s turn (${st.currentColor}).`;
+      syncSoloToView();
+      if (ns.isCpu) {
+        scheduleSolo(700, () => runCpuTurn(expectedRound));
       }
     });
   };
@@ -1004,7 +1202,7 @@ export default function App() {
     loserSeat.eliminated = true;
     loserSeat.immunityRounds = 0;
     recycleSoloHand(s, loserSeat.hand);
-    const alive = s.seats.filter((seat) => !seat.eliminated);
+    const alive = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null);
     const isSelfLoser = loserSeat.index === 0;
     const koEffects: EffectEvent[] = [
       ...baseEffects,
@@ -1012,6 +1210,18 @@ export default function App() {
     ];
 
     if (alive.length <= 1) {
+      const champion = s.seats.find((seat) => seat.finishRank === 1);
+      if (champion) {
+        endSoloRoundWithWinner(
+          s,
+          champion,
+          expectedRound,
+          `KNOCKOUT! ${loserSeat.name} hit ${limit}+ cards!`,
+          `KNOCKOUT! ${loserSeat.name} hit ${limit}+ cards — ${champion.name} takes #1!`,
+          koEffects
+        );
+        return true;
+      }
       const survivor =
         alive[0] ?? s.seats.find((seat) => seat.index !== loserSeat.index) ?? s.seats[0];
       survivor.score += 1;
@@ -1062,7 +1272,7 @@ export default function App() {
       const s = soloRef.current;
       if (!s || s.roundId !== expectedRound || s.turn !== 'guest' || s.winner) return;
       const cpuSeat = s.seats[s.turnIndex];
-      if (!cpuSeat || !cpuSeat.isCpu || cpuSeat.eliminated) return;
+      if (!cpuSeat || !cpuSeat.isCpu || cpuSeat.eliminated || cpuSeat.finishRank !== null) return;
 
       if (s.pendingDrawStack > 0 && isSoloSeatImmune(cpuSeat)) {
         s.pendingDrawStack = 0;
@@ -1121,7 +1331,7 @@ export default function App() {
 
         if (triggerSoloMercyKo(s, cpuSeat, expectedRound, effs)) return;
 
-        if (card && canPlayCard(card, top, s.currentColor)) {
+        if (card && canPlayCard(card, top, s.currentColor, 0, s.difficulty)) {
           s.message = `${cpuSeat.name} drew a playable card...`;
           syncSoloToView(effs);
           scheduleSolo(700, () => {
@@ -1197,7 +1407,7 @@ export default function App() {
         });
 
         if (selfSeat.hand.length === 0) {
-          endSoloRoundWithWinner(
+          handleSoloSeatFinish(
             s,
             selfSeat,
             expectedRound,
@@ -1223,7 +1433,9 @@ export default function App() {
       }
 
       const nextIdx =
-        s.seats[pending.nextTurnIndex] && !s.seats[pending.nextTurnIndex].eliminated
+        s.seats[pending.nextTurnIndex] &&
+        !s.seats[pending.nextTurnIndex].eliminated &&
+        s.seats[pending.nextTurnIndex].finishRank === null
           ? pending.nextTurnIndex
           : advanceSoloIndex(s, 1);
       s.turn = 'busy';
@@ -1254,7 +1466,7 @@ export default function App() {
     penalizedUno: boolean,
     scheduleNextTurn: (nextIdx: number, delayMs: number, nextMessage?: string) => void
   ): boolean => {
-    const aliveSeats = s.seats.filter((seat) => !seat.eliminated);
+    const aliveSeats = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null);
     const aliveOpponents = aliveSeats.filter((seat) => seat.index !== actor.index);
     const vulnerableOpponents = aliveOpponents.filter((seat) => !isSoloSeatImmune(seat));
 
@@ -1343,12 +1555,12 @@ export default function App() {
           targetIndex: targetSeat.index,
         });
         if (targetSeat.hand.length === 0) {
-          endSoloRoundWithWinner(
+          handleSoloSeatFinish(
             s,
             targetSeat,
             expectedRound,
             `${targetSeat.name} accepted Rizzler Arvin 👍 and gave away its last card!`,
-            `${targetSeat.name} wins!`,
+            `${targetSeat.name} finishes!`,
             effects
           );
           return true;
@@ -1467,7 +1679,7 @@ export default function App() {
           seatIndex: actor.index,
           targetIndex: targetSeat.index,
         });
-        const remaining = s.seats.filter((seat) => !seat.eliminated);
+        const remaining = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null);
         if (remaining.length <= 1) {
           const survivor = remaining[0] ?? actor;
           endSoloRoundWithWinner(
@@ -1601,12 +1813,12 @@ export default function App() {
       effects.push({ kind: 'impact', card, activeColor: nextColor, seatIndex: cpuSeat.index });
 
       if (cpuSeat.hand.length === 0) {
-        endSoloRoundWithWinner(
+        handleSoloSeatFinish(
           s,
           cpuSeat,
           expectedRound,
           `${cpuSeat.name} played its last card!`,
-          `${cpuSeat.name} wins this round.`,
+          `${cpuSeat.name} finishes!`,
           effects
         );
         return;
@@ -1658,7 +1870,7 @@ export default function App() {
         return;
       }
 
-      const aliveCount = s.seats.filter((seat) => !seat.eliminated).length;
+      const aliveCount = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null).length;
       const drawAmount = getDrawAmount(card);
 
       if (drawAmount > 0) {
@@ -1712,7 +1924,10 @@ export default function App() {
           scheduleNextTurn(victimIdx, 850);
           return;
         }
-        const rRes = drawColorRoulette(s.deck, s.discard, victimSeat.hand, nextColor);
+        const rRes = drawColorRoulette(s.deck, s.discard, victimSeat.hand, nextColor, 12, {
+          surjoUsed: s.goonerSurjoUsed,
+          surjoDrawChance: s.difficulty === 'bomboclatt' ? 0.03 : 0,
+        });
         if (s.goonerSurjoUsed) {
           for (let i = s.deck.length - 1; i >= 0; i--) {
             if (s.deck[i].value === 'Gooner Surjo') s.deck.splice(i, 1);
@@ -1780,7 +1995,9 @@ export default function App() {
         }
       } else if (card.value === 'Reverse') {
         if (aliveCount <= 2) {
-          const oppSeat = s.seats.find((seat) => !seat.eliminated && seat.index !== cpuSeat.index);
+          const oppSeat = s.seats.find(
+            (seat) => !seat.eliminated && seat.finishRank === null && seat.index !== cpuSeat.index
+          );
           if (oppSeat && isSoloSeatImmune(oppSeat)) {
             effects.push({
               kind: 'immune_block',
@@ -1858,7 +2075,7 @@ export default function App() {
       effects.push({ kind: 'impact', card, activeColor: chosenColor, seatIndex: 0 });
 
       if (selfSeat.hand.length === 0) {
-        endSoloRoundWithWinner(
+        handleSoloSeatFinish(
           s,
           selfSeat,
           expectedRound,
@@ -1914,7 +2131,7 @@ export default function App() {
         return;
       }
 
-      const aliveCount = s.seats.filter((seat) => !seat.eliminated).length;
+      const aliveCount = s.seats.filter((seat) => !seat.eliminated && seat.finishRank === null).length;
       const drawAmount = getDrawAmount(card);
 
       if (drawAmount > 0) {
@@ -1969,7 +2186,10 @@ export default function App() {
           scheduleNextTurn(victimIdx, 850);
           return;
         }
-        const rRes = drawColorRoulette(s.deck, s.discard, victimSeat.hand, chosenColor);
+        const rRes = drawColorRoulette(s.deck, s.discard, victimSeat.hand, chosenColor, 12, {
+          surjoUsed: s.goonerSurjoUsed,
+          surjoDrawChance: s.difficulty === 'bomboclatt' ? 0.03 : 0,
+        });
         if (s.goonerSurjoUsed) {
           for (let i = s.deck.length - 1; i >= 0; i--) {
             if (s.deck[i].value === 'Gooner Surjo') s.deck.splice(i, 1);
@@ -2045,7 +2265,9 @@ export default function App() {
         }
       } else if (card.value === 'Reverse') {
         if (aliveCount <= 2) {
-          const oppSeat = s.seats.find((seat) => !seat.eliminated && seat.index !== selfSeat.index);
+          const oppSeat = s.seats.find(
+            (seat) => !seat.eliminated && seat.finishRank === null && seat.index !== selfSeat.index
+          );
           if (oppSeat && isSoloSeatImmune(oppSeat)) {
             effects.push({
               kind: 'immune_block',
@@ -2083,11 +2305,15 @@ export default function App() {
     [recordSelfWin, runCpuTurn, scheduleSolo, syncSoloToView]
   );
 
-  const sendWsAction = useCallback((action: ClientWsAction) => {
+  const sendWsAction = useCallback((action: ClientWsAction): boolean => {
     const socket = socketRef.current;
-    if (!socket || !socket.connected) return;
+    if (!socket || !socket.connected) {
+      setNetworkError('Reconnecting to multiplayer server — please try again.');
+      return false;
+    }
     const { type, ...payload } = action;
     socket.emit(type, payload);
+    return true;
   }, []);
 
   const clearJoinTimeout = useCallback(() => {
@@ -2098,6 +2324,7 @@ export default function App() {
   }, []);
 
   const disconnectMultiplayer = useCallback(() => {
+    connectSeqRef.current += 1;
     clearJoinTimeout();
     if (socketRef.current) {
       const oldSocket = socketRef.current;
@@ -2109,12 +2336,16 @@ export default function App() {
     lastSyncedViewRef.current = null;
     clearMultiplayerSession();
     setRoomBusy(false);
+    setStartingMatch(false);
+    setKickingSeatIndex(null);
+    setVotingSeatIndex(null);
     setWsStatus('idle');
     setNetworkError(null);
   }, [clearJoinTimeout]);
 
   const connectMultiplayer = useCallback(
     (targetRoomId: string, targetToken: string, joinName: string) => {
+      const seq = ++connectSeqRef.current;
       clearJoinTimeout();
       if (socketRef.current) {
         const oldSocket = socketRef.current;
@@ -2143,54 +2374,73 @@ export default function App() {
       }
 
       setWsStatus('connecting');
-      const clientId = getOrCreateClientId(cleanRoomId);
 
-      const socket = io(serverUrl, {
-        transports: ['polling', 'websocket'],
-        upgrade: true,
-        reconnection: true,
-        reconnectionAttempts: 20,
-        reconnectionDelay: 1000,
-        reconnectionDelayMax: 5000,
-        timeout: 20000,
-      });
-      socketRef.current = socket;
-      let wokeBackend = false;
-      let connectErrCount = 0;
-      let receivedState = false;
+      void verifyUniqueTabClientId(cleanRoomId).then((clientId) => {
+        if (connectSeqRef.current !== seq) return;
 
-      joinTimeoutRef.current = window.setTimeout(() => {
-        if (socketRef.current !== socket || receivedState) return;
-        setRoomBusy(false);
-        setNetworkError(
-          'Still waiting for the multiplayer room response. Check your connection or try joining again.'
-        );
-      }, 25000);
+        const socket = io(serverUrl, {
+          transports: ['polling', 'websocket'],
+          upgrade: true,
+          reconnection: true,
+          reconnectionAttempts: 20,
+          reconnectionDelay: 1000,
+          reconnectionDelayMax: 5000,
+          timeout: 20000,
+        });
+        socketRef.current = socket;
+        let wokeBackend = false;
+        let connectErrCount = 0;
+        let receivedState = false;
 
-      socket.on('connect', () => {
-        if (socketRef.current !== socket) return;
-        connectErrCount = 0;
-        setWsStatus('connected');
-        setNetworkError(null);
-        socket.emit(
-          'join',
-          {
-            roomId: cleanRoomId,
-            token: cleanToken,
-            clientId,
-            name: activeJoinNameRef.current,
-          },
-          (ack?: { ok?: boolean; error?: string }) => {
-            if (socketRef.current !== socket) return;
-            if (ack && ack.ok === false) {
-              clearJoinTimeout();
-              setRoomBusy(false);
-              setNetworkError(ack.error || 'Could not join multiplayer room.');
-              soundFx.playError();
+        joinTimeoutRef.current = window.setTimeout(() => {
+          if (socketRef.current !== socket || receivedState) return;
+          setRoomBusy(false);
+          setNetworkError(
+            'Still waiting for the multiplayer room response. Check your connection or try joining again.'
+          );
+        }, 25000);
+
+        socket.on('connect', () => {
+          if (socketRef.current !== socket) return;
+          connectErrCount = 0;
+          setWsStatus('connected');
+          setNetworkError(null);
+          socket.emit(
+            'join',
+            {
+              roomId: cleanRoomId,
+              token: cleanToken,
+              clientId,
+              name: activeJoinNameRef.current,
+            },
+            (ack?: { ok?: boolean; error?: string }) => {
+              if (socketRef.current !== socket) return;
+              if (ack && ack.ok === false) {
+                clearJoinTimeout();
+                socketRef.current = null;
+                socket.removeAllListeners();
+                socket.disconnect();
+                pendingEffectsRef.current = [];
+                lastSyncedViewRef.current = null;
+                clearMultiplayerSession();
+                modeRef.current = 'solo';
+                roomIdRef.current = null;
+                roomTokenRef.current = null;
+                setRoomId(null);
+                setRoomToken(null);
+                setMultiView(null);
+                setMode('solo');
+                setRoomBusy(false);
+                setStartingMatch(false);
+                setKickingSeatIndex(null);
+                setVotingSeatIndex(null);
+                setWsStatus('idle');
+                setNetworkError(ack.error || 'Could not join multiplayer room.');
+                soundFx.playError();
+              }
             }
-          }
-        );
-      });
+          );
+        });
 
       socket.on('state', (msg: { view: ClientGameView; effects: EffectEvent[] }) => {
         if (socketRef.current !== socket || !msg?.view) return;
@@ -2294,6 +2544,9 @@ export default function App() {
 
       socket.on('disconnect', (reason) => {
         if (socketRef.current !== socket) return;
+        setStartingMatch(false);
+        setKickingSeatIndex(null);
+        setVotingSeatIndex(null);
         const shouldStay =
           modeRef.current === 'multiplayer' &&
           roomIdRef.current?.toUpperCase() === cleanRoomId &&
@@ -2320,12 +2573,15 @@ export default function App() {
           'Unable to reach the multiplayer server right now. Check your connection or try again.'
         );
       });
+      });
     },
     [clearJoinTimeout, playSoundForEffects, recordSelfWin]
   );
 
   // Resume active multiplayer session on page reload (unless opening a new invite link)
   useEffect(() => {
+    if (hasAttemptedResumeRef.current) return;
+    hasAttemptedResumeRef.current = true;
     const saved = loadMultiplayerSession();
     if (!saved) return;
     if (isGuestInvite) {
@@ -2522,7 +2778,7 @@ export default function App() {
   const handleCallUno = useCallback(() => {
     const view = activeView;
     if (!view || view.turn !== view.selfRole || pendingWildUid !== null) return;
-    if (view.seats[view.selfIndex]?.eliminated) return;
+    if (view.seats[view.selfIndex]?.eliminated || view.seats[view.selfIndex]?.finishRank) return;
     if (view.selfHand.length < 2 || view.selfUnoArmed) return;
 
     if (mode === 'multiplayer') {
@@ -2542,13 +2798,12 @@ export default function App() {
   const handleDrawOrPass = useCallback(() => {
     const view = activeView;
     if (!view || view.turn !== view.selfRole || pendingWildUid !== null) return;
-    if (view.seats[view.selfIndex]?.eliminated) return;
+    if (view.seats[view.selfIndex]?.eliminated || view.seats[view.selfIndex]?.finishRank) return;
 
     if (mode === 'multiplayer') {
       if (view.drawnUid !== null && view.pendingDrawStack === 0) {
         sendWsAction({ type: 'pass' });
       } else {
-        soundFx.playDraw();
         sendWsAction({ type: 'draw' });
       }
       return;
@@ -2618,7 +2873,7 @@ export default function App() {
 
     s.drawnUid = card.uid;
     const top = s.discard[s.discard.length - 1];
-    s.message = canPlayCard(card, top, s.currentColor)
+    s.message = canPlayCard(card, top, s.currentColor, 0, s.difficulty)
       ? 'You drew a playable card — play it or pass.'
       : 'No match — pass your turn.';
     syncSoloToView(effects);
@@ -2628,7 +2883,7 @@ export default function App() {
     (uid: number) => {
       const view = activeView;
       if (!view || view.turn !== view.selfRole || pendingWildUid !== null) return;
-      if (view.seats[view.selfIndex]?.eliminated) return;
+      if (view.seats[view.selfIndex]?.eliminated || view.seats[view.selfIndex]?.finishRank) return;
       const card = view.selfHand.find((c) => c.uid === uid);
       if (!card) return;
 
@@ -2689,11 +2944,15 @@ export default function App() {
   const handleRestartRound = useCallback(() => {
     setPendingWildUid(null);
     if (mode === 'multiplayer') {
-      sendWsAction({ type: 'restart', difficulty });
+      const isHost = multiView ? multiView.selfIndex === (multiView.hostIndex ?? 0) : false;
+      sendWsAction({
+        type: 'restart',
+        difficulty: isHost ? difficulty : (multiView?.difficulty ?? difficulty),
+      });
     } else {
       startSoloRound(playerName, true, difficulty, playerCount);
     }
-  }, [difficulty, mode, playerCount, playerName, sendWsAction, startSoloRound]);
+  }, [difficulty, mode, multiView, playerCount, playerName, sendWsAction, startSoloRound]);
 
   useEffect(() => {
     if (screen === 'TITLE_MENU') {
@@ -2909,8 +3168,14 @@ export default function App() {
         e.preventDefault();
         handleCallUno();
       } else if (e.key === 'r' || e.key === 'R') {
-        e.preventDefault();
-        handleRestartRound();
+        const canRestart =
+          mode === 'solo' ||
+          screen === 'GAME_OVER' ||
+          Boolean(multiView && multiView.selfIndex === (multiView.hostIndex ?? 0));
+        if (canRestart) {
+          e.preventDefault();
+          handleRestartRound();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -2922,6 +3187,8 @@ export default function App() {
     handleDrawOrPass,
     handleRestartRound,
     handleWildColorSelect,
+    mode,
+    multiView,
     pendingWildUid,
     screen,
     showNameModal,
@@ -2973,6 +3240,14 @@ export default function App() {
     setShowNameModal(false);
 
     if (mode === 'multiplayer') {
+      activeJoinNameRef.current = cleaned;
+      if (roomIdRef.current && roomTokenRef.current) {
+        saveMultiplayerSession({
+          roomId: roomIdRef.current,
+          token: roomTokenRef.current,
+          name: cleaned,
+        });
+      }
       sendWsAction({ type: 'rename', name: cleaned });
     } else if (screen !== 'TITLE_MENU') {
       if (soloRef.current) {
@@ -2980,6 +3255,7 @@ export default function App() {
       }
       if (
         (cleaned.toLowerCase() === 'j4s1r' && playerName.toLowerCase() !== 'j4s1r') ||
+        (cleaned.toLowerCase() === 'tuz' && playerName.toLowerCase() !== 'tuz') ||
         (cleaned.toLowerCase() === 'j4s1rlol' &&
           playerName.toLowerCase() !== 'j4s1rlol' &&
           soloRef.current?.difficulty === 'bomboclatt')
@@ -3985,30 +4261,56 @@ export default function App() {
             {activeView && activeView.playerCount === 2 && (() => {
               const oppSeat =
                 activeView.seats.find((s) => s.index !== activeView.selfIndex) ?? activeView.seats[1];
-              const oppImmunity = !oppSeat?.eliminated ? (oppSeat?.immunityRounds ?? 0) : 0;
+              const oppRank =
+                typeof oppSeat?.finishRank === 'number' && oppSeat.finishRank > 0
+                  ? oppSeat.finishRank
+                  : null;
+              const oppImmunity =
+                !oppSeat?.eliminated && oppRank === null ? (oppSeat?.immunityRounds ?? 0) : 0;
               return (
                 <div className="pointer-events-none absolute top-3 left-3 sm:top-5 sm:left-5 flex items-center gap-3">
-                  <div
-                    className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
-                    style={{
-                      backgroundColor:
-                        activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
-                          ? 'rgba(238, 63, 79, 0.28)'
-                          : `${activeTheme.surface}e6`,
-                      borderColor:
-                        oppImmunity > 0
-                          ? '#fde047'
-                          : activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
-                            ? activeTheme.accent
-                            : activeTheme.surfaceBorder,
-                    }}
-                  >
-                    {activeView.opponentName.charAt(0).toUpperCase()}
+                  <div className="relative">
+                    <div
+                      className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
+                      style={{
+                        backgroundColor:
+                          oppRank === 1
+                            ? 'rgba(250, 204, 21, 0.24)'
+                            : activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
+                              ? 'rgba(238, 63, 79, 0.28)'
+                              : `${activeTheme.surface}e6`,
+                        borderColor:
+                          oppRank === 1
+                            ? '#fde047'
+                            : oppRank === 2
+                              ? '#cbd5e1'
+                              : oppImmunity > 0
+                                ? '#fde047'
+                                : activeView.turn !== activeView.selfRole && activeView.turn !== 'over'
+                                  ? activeTheme.accent
+                                  : activeTheme.surfaceBorder,
+                      }}
+                    >
+                      {activeView.opponentName.charAt(0).toUpperCase()}
+                    </div>
+                    {oppRank !== null && (
+                      <div
+                        className="absolute -top-2.5 -right-2 px-1.5 h-5 min-w-5 rounded-full border inline-flex items-center justify-center gap-0.5 text-[10px] font-black shadow-md font-mono-tabular"
+                        style={{
+                          backgroundColor: oppRank === 1 ? '#facc15' : oppRank === 2 ? '#e2e8f0' : '#fb923c',
+                          borderColor: oppRank === 1 ? '#92400e' : oppRank === 2 ? '#475569' : '#7c2d12',
+                          color: oppRank === 1 ? '#451a03' : '#0f172a',
+                        }}
+                      >
+                        <Crown className="w-2.5 h-2.5" strokeWidth={2.5} />
+                        <span>{oppRank}</span>
+                      </div>
+                    )}
                   </div>
                   <div className="leading-tight">
                     <div className="text-sm font-semibold text-[#f4f4ed] flex items-center gap-2">
                       <span>{activeView.opponentName}</span>
-                      {activeView.opponentCount === 1 && (
+                      {oppRank === null && activeView.opponentCount === 1 && (
                         <span className="text-xs font-bold" style={{ color: activeTheme.accent }}>
                           UNO!
                         </span>
@@ -4021,17 +4323,25 @@ export default function App() {
                       )}
                     </div>
                     <div className="text-xs text-[#9fb3b0] font-mono-tabular">
-                      {activeView.opponentCount} card{activeView.opponentCount === 1 ? '' : 's'}
-                      {(() => {
-                        const limit = getHandLimit(activeView.difficulty);
-                        const warn = limit ? Math.ceil(limit * 0.64) : 0;
-                        return limit !== null && activeView.opponentCount >= warn ? (
-                          <span className="ml-1.5 font-bold text-[#f43f5e]">
-                            ({activeView.opponentCount}/{limit} KO)
-                          </span>
-                        ) : null;
-                      })()}
-                      {mode === 'multiplayer' && !activeView.opponentConnected ? ' · waiting' : ''}
+                      {oppRank !== null ? (
+                        <span style={{ color: oppRank === 1 ? '#fef08a' : '#e2e8f0' }}>
+                          #{oppRank} Finished
+                        </span>
+                      ) : (
+                        <>
+                          {activeView.opponentCount} card{activeView.opponentCount === 1 ? '' : 's'}
+                          {(() => {
+                            const limit = getHandLimit(activeView.difficulty);
+                            const warn = limit ? Math.ceil(limit * 0.64) : 0;
+                            return limit !== null && activeView.opponentCount >= warn ? (
+                              <span className="ml-1.5 font-bold text-[#f43f5e]">
+                                ({activeView.opponentCount}/{limit} KO)
+                              </span>
+                            ) : null;
+                          })()}
+                          {mode === 'multiplayer' && !activeView.opponentConnected ? ' · waiting' : ''}
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -4048,48 +4358,86 @@ export default function App() {
 
             {activeView && (() => {
               const selfSeatInfo = activeView.seats[activeView.selfIndex];
-              const selfImmunity = !selfSeatInfo?.eliminated ? (selfSeatInfo?.immunityRounds ?? 0) : 0;
+              const selfRank =
+                typeof selfSeatInfo?.finishRank === 'number' && selfSeatInfo.finishRank > 0
+                  ? selfSeatInfo.finishRank
+                  : null;
+              const selfImmunity =
+                !selfSeatInfo?.eliminated && selfRank === null ? (selfSeatInfo?.immunityRounds ?? 0) : 0;
               return (
                 <div className="pointer-events-none absolute bottom-4 left-3 sm:bottom-6 sm:left-5 hidden sm:flex items-center gap-3">
-                  <div
-                    className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
-                    style={{
-                      backgroundColor:
-                        selfImmunity > 0
-                          ? 'rgba(236, 72, 153, 0.24)'
-                          : isMyTurn
-                            ? 'rgba(47, 134, 240, 0.28)'
-                            : `${activeTheme.surface}e6`,
-                      borderColor:
-                        selfImmunity > 0
-                          ? '#fde047'
-                          : isMyTurn
-                            ? activeTheme.accent
-                            : activeTheme.surfaceBorder,
-                    }}
-                  >
-                    {activeView.selfName.charAt(0).toUpperCase()}
+                  <div className="relative">
+                    <div
+                      className="h-10 w-10 rounded-full flex items-center justify-center font-display font-bold text-base border-2 transition-colors"
+                      style={{
+                        backgroundColor:
+                          selfRank === 1
+                            ? 'rgba(250, 204, 21, 0.24)'
+                            : selfImmunity > 0
+                              ? 'rgba(236, 72, 153, 0.24)'
+                              : isMyTurn
+                                ? 'rgba(47, 134, 240, 0.28)'
+                                : `${activeTheme.surface}e6`,
+                        borderColor:
+                          selfRank === 1
+                            ? '#fde047'
+                            : selfRank === 2
+                              ? '#cbd5e1'
+                              : selfRank !== null
+                                ? '#fdba74'
+                                : selfImmunity > 0
+                                  ? '#fde047'
+                                  : isMyTurn
+                                    ? activeTheme.accent
+                                    : activeTheme.surfaceBorder,
+                      }}
+                    >
+                      {activeView.selfName.charAt(0).toUpperCase()}
+                    </div>
+                    {selfRank !== null && (
+                      <div
+                        className="absolute -top-2.5 -right-2 px-1.5 h-5 min-w-5 rounded-full border inline-flex items-center justify-center gap-0.5 text-[10px] font-black shadow-md font-mono-tabular"
+                        style={{
+                          backgroundColor:
+                            selfRank === 1 ? '#facc15' : selfRank === 2 ? '#e2e8f0' : selfRank === 3 ? '#fb923c' : '#cbd5e1',
+                          borderColor:
+                            selfRank === 1 ? '#92400e' : selfRank === 2 ? '#475569' : selfRank === 3 ? '#7c2d12' : '#334155',
+                          color: selfRank === 1 ? '#451a03' : '#0f172a',
+                        }}
+                      >
+                        <Crown className="w-2.5 h-2.5" strokeWidth={2.5} />
+                        <span>{selfRank}</span>
+                      </div>
+                    )}
                   </div>
                   <div className="leading-tight">
                     <div className="text-sm font-semibold text-[#f4f4ed] flex items-center gap-2">
                       <span>{activeView.selfName}</span>
-                      {activeView.selfHand.length === 1 && (
+                      {selfRank === null && activeView.selfHand.length === 1 && (
                         <span className="text-xs font-bold" style={{ color: activeTheme.accent }}>
                           UNO!
                         </span>
                       )}
                     </div>
                     <div className="text-xs text-[#9fb3b0] font-mono-tabular">
-                      {activeView.selfHand.length} card{activeView.selfHand.length === 1 ? '' : 's'}
-                      {(() => {
-                        const limit = getHandLimit(activeView.difficulty);
-                        const warn = limit ? Math.ceil(limit * 0.64) : 0;
-                        return limit !== null && activeView.selfHand.length >= warn ? (
-                          <span className="ml-1.5 font-bold text-[#f43f5e]">
-                            ({activeView.selfHand.length}/{limit} KO)
-                          </span>
-                        ) : null;
-                      })()}
+                      {selfRank !== null ? (
+                        <span style={{ color: selfRank === 1 ? '#fef08a' : '#e2e8f0' }}>
+                          #{selfRank} Finished
+                        </span>
+                      ) : (
+                        <>
+                          {activeView.selfHand.length} card{activeView.selfHand.length === 1 ? '' : 's'}
+                          {(() => {
+                            const limit = getHandLimit(activeView.difficulty);
+                            const warn = limit ? Math.ceil(limit * 0.64) : 0;
+                            return limit !== null && activeView.selfHand.length >= warn ? (
+                              <span className="ml-1.5 font-bold text-[#f43f5e]">
+                                ({activeView.selfHand.length}/{limit} KO)
+                              </span>
+                            ) : null;
+                          })()}
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -4183,18 +4531,24 @@ export default function App() {
               }
 
               const selfSeatInfo = activeView.seats[activeView.selfIndex];
+              const selfRank =
+                typeof selfSeatInfo?.finishRank === 'number' && selfSeatInfo.finishRank > 0
+                  ? selfSeatInfo.finishRank
+                  : null;
               const selfImmunityRounds =
-                !selfSeatInfo?.eliminated ? (selfSeatInfo?.immunityRounds ?? 0) : 0;
+                !selfSeatInfo?.eliminated && selfRank === null ? (selfSeatInfo?.immunityRounds ?? 0) : 0;
               const selfEliminated = Boolean(selfSeatInfo?.eliminated);
               const hasStack = activeView.pendingDrawStack > 0;
               const mustCallUno =
                 !selfEliminated &&
+                selfRank === null &&
                 isMyTurn &&
                 activeView.selfHand.length === 2 &&
                 !activeView.selfUnoArmed &&
                 !hasStack;
               const canPressUno =
                 !selfEliminated &&
+                selfRank === null &&
                 isMyTurn &&
                 pendingWildUid === null &&
                 !activeView.selfUnoArmed &&
@@ -4233,7 +4587,39 @@ export default function App() {
                           </span>
                         </motion.div>
                       )}
-                      {selfEliminated ? (
+                      {selfRank !== null ? (
+                        <div className="flex items-center gap-2">
+                          <div
+                            className="h-9 sm:h-10 px-4 rounded-xl border text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shadow-lg backdrop-blur-sm"
+                            style={{
+                              backgroundColor:
+                                selfRank === 1
+                                  ? 'rgba(84, 58, 12, 0.92)'
+                                  : 'rgba(20, 29, 44, 0.92)',
+                              borderColor:
+                                selfRank === 1 ? '#fde047' : selfRank === 2 ? '#cbd5e1' : '#fdba74',
+                              color:
+                                selfRank === 1 ? '#fef08a' : selfRank === 2 ? '#e2e8f0' : '#fed7aa',
+                            }}
+                          >
+                            <Crown className="w-4 h-4" />
+                            <span>#{selfRank} Finished · Watching Match</span>
+                          </div>
+                          {mode === 'solo' && (
+                            <motion.button
+                              whileHover={{ scale: 1.04 }}
+                              whileTap={{ scale: 0.96 }}
+                              type="button"
+                              onClick={() => startSoloRound(undefined, true)}
+                              className="h-9 sm:h-10 px-4 rounded-xl text-xs sm:text-sm font-bold text-[#151c27] shadow-lg inline-flex items-center gap-1.5"
+                              style={{ backgroundColor: activeTheme.accent }}
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                              <span>New Round</span>
+                            </motion.button>
+                          )}
+                        </div>
+                      ) : selfEliminated ? (
                         <div className="flex items-center gap-2">
                           <div className="h-9 sm:h-10 px-4 rounded-xl border border-[#f43f5e]/50 bg-[#881337]/80 text-[#ffe4e6] text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 shadow-lg backdrop-blur-sm">
                             <Skull className="w-4 h-4 text-[#fda4af]" />
@@ -5004,18 +5390,42 @@ export default function App() {
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ delay: 0.18 }}
-                    className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-mono-tabular text-[#d6e2e0] mt-2 mb-2"
+                    className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-xs font-mono-tabular text-[#d6e2e0] mt-2 mb-2"
                   >
-                    {activeView.seats.map((seat) => (
-                      <span
-                        key={seat.index}
-                        style={{
-                          color: seat.index === activeView.winnerIndex ? activeTheme.accent : undefined,
-                        }}
-                      >
-                        {seat.name}: {seat.score}
-                      </span>
-                    ))}
+                    {[...activeView.seats]
+                      .sort((a, b) => (a.finishRank ?? 99) - (b.finishRank ?? 99) || b.score - a.score)
+                      .map((seat) => {
+                        const r =
+                          typeof seat.finishRank === 'number' && seat.finishRank > 0
+                            ? seat.finishRank
+                            : null;
+                        return (
+                          <span
+                            key={seat.index}
+                            className="inline-flex items-center gap-1"
+                            style={{
+                              color:
+                                r === 1 || seat.index === activeView.winnerIndex
+                                  ? '#fde047'
+                                  : r === 2
+                                    ? '#e2e8f0'
+                                    : r === 3
+                                      ? '#fdba74'
+                                      : undefined,
+                            }}
+                          >
+                            {r !== null && (
+                              <span className="inline-flex items-center gap-0.5 font-black">
+                                <Crown className="w-3 h-3" />
+                                {r}
+                              </span>
+                            )}
+                            <span>
+                              {seat.name}: {seat.score}
+                            </span>
+                          </span>
+                        );
+                      })}
                   </motion.div>
                 )}
 
@@ -5235,7 +5645,33 @@ export default function App() {
                                 You
                               </span>
                             )}
-                            {!seat.eliminated && (seat.immunityRounds ?? 0) > 0 && (
+                            {typeof seat.finishRank === 'number' && seat.finishRank > 0 && (
+                              <span
+                                className="inline-flex items-center gap-0.5 text-[10px] font-black uppercase px-1.5 py-0.5 rounded border font-mono-tabular"
+                                style={{
+                                  backgroundColor:
+                                    seat.finishRank === 1
+                                      ? 'rgba(250, 204, 21, 0.22)'
+                                      : 'rgba(148, 163, 184, 0.16)',
+                                  borderColor:
+                                    seat.finishRank === 1
+                                      ? '#fde047'
+                                      : seat.finishRank === 2
+                                        ? '#cbd5e1'
+                                        : '#fdba74',
+                                  color:
+                                    seat.finishRank === 1
+                                      ? '#fef08a'
+                                      : seat.finishRank === 2
+                                        ? '#e2e8f0'
+                                        : '#fed7aa',
+                                }}
+                              >
+                                <Crown className="w-2.5 h-2.5" />
+                                {seat.finishRank}
+                              </span>
+                            )}
+                            {!seat.eliminated && !seat.finishRank && (seat.immunityRounds ?? 0) > 0 && (
                               <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200 border border-amber-300/40 font-mono-tabular">
                                 <Shield className="w-2.5 h-2.5 text-amber-300" />
                                 {seat.immunityRounds}R
@@ -5244,12 +5680,16 @@ export default function App() {
                           </div>
                           <div className="text-xs font-mono-tabular text-[#9fb3b0] mt-0.5">
                             {seat.isCpu
-                              ? `CPU · ${seat.cardCount} cards · ${seat.score} wins`
+                              ? seat.finishRank
+                                ? `CPU · #${seat.finishRank} Finished · ${seat.score} wins`
+                                : `CPU · ${seat.cardCount} cards · ${seat.score} wins`
                               : !isOccupiedHuman
                                 ? 'Open seat'
                                 : seat.eliminated
                                   ? 'Eliminated (Mercy KO)'
-                                  : `${seat.connected ? 'Connected' : 'Disconnected'} · ${seat.cardCount} cards · ${seat.score} wins`}
+                                  : seat.finishRank
+                                    ? `#${seat.finishRank} Finished · ${seat.score} wins`
+                                    : `${seat.connected ? 'Connected' : 'Disconnected'} · ${seat.cardCount} cards · ${seat.score} wins`}
                           </div>
                         </div>
 
